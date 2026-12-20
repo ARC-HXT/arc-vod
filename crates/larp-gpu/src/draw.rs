@@ -14962,7 +14962,7 @@ mod tests {
                         compute,
                         Arg::Cbv
                     ));
-                    let sent = state.sent.at(compute, 0);
+                    let sent = state.sent.slots[usize::from(compute)][0];
                     assert_eq!(sent.kind, Some(Arg::Cbv));
                     assert_eq!(sent.value, gpu.unwrap_or(zeros));
                     if compute {
