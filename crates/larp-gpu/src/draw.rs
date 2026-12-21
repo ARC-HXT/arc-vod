@@ -9166,10 +9166,6 @@ impl State {
                         ) else {
                             return false;
                         };
-                        if gpu == 0 {
-                            self.scratch.made = made;
-                            return false;
-                        }
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);

@@ -649,12 +649,23 @@ pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, lost: &[(u64, u64)]
 }
 
 /// With the feed's lock held behind a take: waits for the bytes of writes in
-/// place decided before it ([`write_order`]). A copy of the take may hold
-/// newer bytes of the same range, and can run on the copy queue before the
+/// place decided before it ([`claim_write_tickets`]). A copy of the take may
+/// hold newer bytes of the same range, and can run on the copy queue before the
 /// submission's cut waits for them.
 pub(super) fn landed() {
     if in_use() {
-        drop(write_order());
+        for gate in &STRIPE_GATES {
+            let want = gate.next.load(Relaxed);
+            let mut spins = 0u32;
+            while gate.done.load(Acquire) < want {
+                if spins < 256 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
     }
 }
 
