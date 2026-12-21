@@ -604,6 +604,7 @@ impl Variants {
 }
 
 fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
+    let content_hash = crate::shader_cache::content_hash16(&host);
     let dxil = Arc::from(std::mem::take(&mut host.dxil));
     let selected = Translated {
         host,
@@ -613,6 +614,7 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         stores_images: t.stores_images,
         threads: t.threads,
         replaced: false,
+        content_hash,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     };
@@ -626,6 +628,8 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         translated: OnceLock::from(Some(selected)),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: OnceLock::new(),
+        unpromoted_quad: OnceLock::new(),
     })
 }
 
