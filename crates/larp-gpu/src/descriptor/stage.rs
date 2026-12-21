@@ -1037,7 +1037,21 @@ impl Hasher for KeyHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Byte-view records and texture descriptions reach us as byte
+        // slices. Mix a word at a time, even when the slice is unaligned.
+        let (words, mut tail) = bytes.as_chunks::<8>();
+        if !words.is_empty() {
+            self.write_usize(bytes.len());
+            for &word in words {
+                self.write_u64(u64::from_ne_bytes(word));
+            }
+            // An odd number of u32s leaves one more word to mix.
+            if let Some((word, rest)) = tail.split_first_chunk::<4>() {
+                self.write_u32(u32::from_ne_bytes(*word));
+                tail = rest;
+            }
+        }
+        for &b in tail {
             self.write_u64(u64::from(b));
         }
     }
@@ -1301,6 +1315,24 @@ const TEXTURE: u32 = 1 << 31;
 /// The table's entry `i`, if its page is made.
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
+}
+
+/// The same indexed entries as the quick path, without making a page or
+/// following an entry's revocable view pointer. Frame sets have no entry.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks both indices and acquires a published,
+        // permanently owned page. The hint addresses the 64-byte Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
@@ -3566,11 +3598,41 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-pub(crate) use tests::run_isolated;
+pub(crate) use tests::{framed_test_record, indexed_test_record, run_isolated, run_isolated_with};
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prefetch_skips_missing_pages_and_out_of_range_indices() {
+        if run_isolated("descriptor::stage::tests::prefetch_skips_missing_pages_and_out_of_range_indices") {
+            return;
+        }
+        let last = (PAGE * PAGES - 1) as u32;
+        let mut record = Record { i: last, generation: 5, carried: [0; 5] };
+        assert!(TABLE.made(last).is_none());
+        prefetch_entry(&record);
+        prefetch_entry(&Record { i: last + 1, ..record });
+        prefetch_entry(&Record { i: u32::MAX, ..record });
+        assert!(TABLE.made(last).is_none());
+        let entry = TABLE.entry(last).unwrap();
+        prefetch_entry(&record);
+        assert_eq!(entry.key.load(Relaxed), 0);
+        for kind in [PLACED, MIP] {
+            record.generation = kind << KIND_SHIFT;
+            record.carried = entry_words(&record, last, 1);
+            prefetch_entry(&record);
+            assert!(PLACED_TABLE.made(last).is_none());
+            record.carried = entry_words(&record, u32::MAX, 1);
+            prefetch_entry(&record);
+        }
+        record.carried = entry_words(&record, last, 1);
+        let placed = PLACED_TABLE.entry(last).unwrap();
+        prefetch_entry(&record);
+        assert_eq!(placed.version.load(Relaxed), 0);
+    }
 
     #[test]
     fn history_drops_whole_batches_and_bounds_range_checks() {
@@ -3607,6 +3669,23 @@ pub(super) mod tests {
         changed(addr, addr + 1);
         assert_eq!((seq(), buffer_seq()), (start + 3, buffers + 1));
         assert!(met_since(start + 2, (addr, addr + 1)));
+    }
+
+    #[test]
+    fn streaming_moves_only_overlapping_staged_answers() {
+        if run_isolated("descriptor::stage::tests::streaming_moves_only_overlapping_staged_answers") {
+            return;
+        }
+        let record = Record { i: 11, generation: 5, carried: [0; 5] };
+        put_entry(&TABLE, &RANGED, record.i, 0, 5 << 32 | 42, Some((0x20000, 0x20040)));
+        let before = (seq(), moved(), published());
+        placed_texture_changed(0x20040);
+        assert_eq!((seq(), moved(), published()), (before.0 + 1, before.1, before.2));
+        assert_eq!(quick(&record).unwrap().index, 42);
+        placed_texture_changed(0x20020);
+        assert!(quick(&record).is_none());
+        assert!(moved() > before.1);
+        assert!(met_while_made((0x20000, 0x20040), before.0, 0));
     }
 
     #[test]
@@ -4049,6 +4128,58 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn key_hasher_mixes_each_word_and_trailing_byte() {
+        let hash = |bytes: &[u8]| {
+            let mut h = KeyHasher::default();
+            h.write_usize(0x1234);
+            h.write(bytes);
+            h.finish()
+        };
+        let mut data: [u8; 65] = std::array::from_fn(|i| i as u8);
+        let mut expected = KeyHasher::default();
+        expected.write_usize(0x1234);
+        expected.write_usize(12);
+        expected.write_u64(u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
+        expected.write_u32(u32::from_ne_bytes([9, 10, 11, 12]));
+        assert_eq!(hash(&data[1..13]), expected.finish());
+
+        for len in 0..=64 {
+            let bytes = &mut data[1..1 + len];
+            let original = hash(bytes);
+            for i in 0..len {
+                bytes[i] ^= 0x80;
+                assert_ne!(hash(bytes), original, "length {len}, byte {i}");
+                bytes[i] ^= 0x80;
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_keys_survive_growth_and_borrowed_lookups() {
+        let mut views = crate::host::FastMap::default();
+        let mut descriptions = crate::host::FastMap::default();
+        for i in 0..128u32 {
+            views.insert((7usize, [1, 2, 3, u64::from(i)], 1u8), i);
+            let mut words = [0u32; 14];
+            words[13] = i;
+            descriptions.insert(words, i);
+        }
+        for i in 0..128u32 {
+            let record = [1, 2, 3, u64::from(i)];
+            assert_eq!(views.get(&(7, record, 1)), Some(&i));
+            assert_eq!(views.get(&(7, record, 0)), None);
+            assert_eq!(views.get(&(8, record, 1)), None);
+
+            let mut words = [0u32; 14];
+            words[13] = i;
+            assert_eq!(descriptions.get(words.as_slice()), Some(&i));
+            assert_eq!(descriptions.get(&words[..13]), None);
+            words[0] = 1;
+            assert_eq!(descriptions.get(words.as_slice()), None);
+        }
+    }
+
+    #[test]
     fn striped_sweep_visits_each_page_shard_and_thread_set_once_per_cycle() {
         let swept = AtomicU64::new(0);
         for cycle in 0..3 {
@@ -4462,12 +4593,38 @@ pub(super) mod tests {
         e.key.store(key_val, Release);
     }
 
+    pub(crate) fn indexed_test_record(index: u32) -> [u64; 4] {
+        let mut words = [0u64; 4];
+        put_entry(&TABLE, &RANGED, 11, 0, 5 << 32 | u64::from(index), Some((0x30000, 0x30040)));
+        super::super::write_words_in_table(words.as_mut_ptr() as u64, 11, 5, Some([0; 5]));
+        words
+    }
+
+    /// Model the slot transfer without a D3D device. Dropping the returned
+    /// set retires the slot behind the test's Live list through the real
+    /// FrameSet::drop path. No owner can answer for it after that.
+    pub(crate) fn framed_test_record(range: (u64, u64)) -> (Arc<FrameSet>, [u64; 4]) {
+        assert!(heap().is_none());
+        let set = FrameSet::new();
+        let [i, generation] = super::super::placed_words(1, range.0);
+        let record = Record { i, generation, carried: [0; 5] };
+        let carried = Carried { index: 11, slot: 1, serial: set.serial, position: 0 };
+        {
+            let mut inner = set.inner.lock().unwrap();
+            inner.slots.push(carried.slot);
+            inner.ranges.push((range.0, range.1, carried.slot));
+        }
+        let mut words = [0u64; 4];
+        super::super::write_words_in_table(words.as_mut_ptr() as u64, i, generation, Some(carried_words(&record, &carried)));
+        (set, words)
+    }
+
     // Production table, range index, staging heap and list order are process globals.
     pub(crate) fn run_isolated(test: &str) -> bool {
         run_isolated_with(test, |_| {})
     }
 
-    fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
+    pub(crate) fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;
