@@ -34,6 +34,7 @@ mod refill;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod cardpages;
 mod poolheap;
 mod ownedslab;
 mod directslab;
@@ -119,6 +120,9 @@ pub mod rootsize;
 mod renderopt;
 mod rt;
 mod sampler;
+pub use sampler::{
+    ask_aniso16, ask_texture_sharpness, parse_texture_sharpness, sampler_options, with_asked_samplers,
+};
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
