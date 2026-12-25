@@ -2626,20 +2626,22 @@ pub(super) fn read_exact_at(
 /// kernel reads so reconnect sleeps never starve healthy drives.
 #[inline]
 fn read_exact_from_file(entry: &File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    let mut set = entry.handle_set();
+    let set = std::cell::RefCell::new(entry.handle_set());
     read_exact_with_recovery(
         out,
         offset,
         |buf, at| {
             let _permit = SlowStartPermit::acquire();
-            set.reader(entry).seek_read(buf, at)
+            let current = Arc::clone(&*set.borrow());
+            current.reader(entry).seek_read(buf, at)
         },
         inflate_cache::release_decoded,
         |err| {
-            let Some(fresh) = entry.recover_handles(set.epoch, err) else {
+            let failed_epoch = set.borrow().epoch;
+            let Some(fresh) = entry.recover_handles(failed_epoch, err) else {
                 return false;
             };
-            set = fresh;
+            *set.borrow_mut() = fresh;
             true
         },
         std::thread::sleep,
