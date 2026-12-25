@@ -35,6 +35,16 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 /// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
 const JUMP_LEN: usize = JUMP.len() + 8;
+/// Maximum byte length of a near stub placed by [`jump_stub`].
+const MAX_STUB: usize = 512;
+
+/// Encodes a 14-byte position-independent `jmp qword ptr [rip + 0]; <target>`.
+pub fn absolute_jump(target: usize) -> [u8; 14] {
+    let mut bytes = [0u8; JUMP_LEN];
+    bytes[..6].copy_from_slice(&JUMP);
+    bytes[6..].copy_from_slice(&(target as u64).to_le_bytes());
+    bytes
+}
 /// The most bytes a detour displaces: a five-byte jump can end inside an
 /// instruction of up to fifteen.
 const MAX_DISPLACED: usize = 19;
@@ -365,4 +375,175 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+/// Writes `original` back over `target` without comparing the current bytes
+/// (used to roll back an earlier [`patch`] or [`jump_stub`] when a multi-site
+/// installation fails midway).
+///
+/// # Safety
+/// `target` is mapped code of at least `original.len()` bytes and no thread is
+/// executing those bytes during restoration.
+pub unsafe fn restore_bytes(target: usize, original: &[u8]) -> Result<(), DetourError> {
+    if original.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: mapped code, by contract; made writable for the write and
+    // given its protection back.
+    unsafe {
+        let mut before = 0u32;
+        if VirtualProtect(target as *const _, original.len(), PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        std::ptr::copy_nonoverlapping(original.as_ptr(), target as *mut u8, original.len());
+        VirtualProtect(target as *const _, original.len(), before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, original.len());
+    }
+    Ok(())
+}
+
+/// Puts `stub` (up to [`MAX_STUB`] bytes, position-independent code that exits
+/// through its own jumps rather than returning to `target`) in a page of ours
+/// near `target` and writes a 5-byte `jmp rel32` to it over `old`, filling any
+/// remaining bytes of `old` with `int3` (`0xCC`). On an error the code at
+/// `target` is untouched.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` (`old.len() >= 5`) are whole
+/// instructions that no branch targets mid-sequence; `stub` preserves every
+/// register the title expects and never returns to `target`; no thread is
+/// executing those bytes yet.
+pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > MAX_STUB {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let alloc = stub.len().next_multiple_of(16);
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + alloc <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: our page, executable whenever code in it can run.
+        unsafe {
+            let mut was = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
+            if alloc > stub.len() {
+                std::ptr::write_bytes((page + used + stub.len()) as *mut u8, 0xCC, alloc - stub.len());
+            }
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, alloc);
+        }
+        pages[index].1 = used + alloc;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0xCCu8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+
+    struct CodePage(usize);
+
+    impl CodePage {
+        fn new(code: &[u8]) -> Self {
+            // SAFETY: fresh RW page allocated for the test and sealed RX below.
+            let ptr = unsafe {
+                VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            };
+            assert!(!ptr.is_null(), "VirtualAlloc failed");
+            // SAFETY: freshly mapped PAGE bytes.
+            unsafe {
+                std::ptr::write_bytes(ptr as *mut u8, 0xCC, PAGE);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), ptr as *mut u8, code.len());
+                let mut old = 0u32;
+                assert_ne!(VirtualProtect(ptr, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+                FlushInstructionCache(GetCurrentProcess(), ptr, PAGE);
+            }
+            Self(ptr as usize)
+        }
+    }
+
+    impl Drop for CodePage {
+        fn drop(&mut self) {
+            // SAFETY: allocated by VirtualAlloc above.
+            unsafe {
+                VirtualFree(self.0 as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn jump_stub_and_restore_bytes_work_end_to_end() {
+        // fn(x) -> x + 2 whose 7-byte epilogue (`add rsp, 0x28; xor edx, edx; ret`) becomes a jump
+        // to a stub adding 40 more before running the epilogue.
+        let function = [
+            0x48, 0x8D, 0x41, 0x02, // lea rax, [rcx+2]
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0x48, 0x83, 0xC4, 0x28, 0x31, 0xD2, 0xC3, // add rsp, 0x28; xor edx, edx; ret
+        ];
+        let epilogue = &function[8..];
+        let page = CodePage::new(&function);
+        let call = |x: usize| -> usize {
+            // SAFETY: `page` holds a valid win64 function of signature `fn(usize) -> usize`.
+            unsafe {
+                std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> usize>(page.0)(x)
+            }
+        };
+        assert_eq!(call(100), 102);
+
+        let mut stub = vec![0x48, 0x83, 0xC0, 0x28]; // add rax, 40
+        stub.extend_from_slice(epilogue);
+        // SAFETY: idle epilogue on our test page.
+        unsafe { jump_stub(page.0 + 8, epilogue, &stub) }.unwrap();
+        assert_eq!(call(100), 142);
+
+        // SAFETY: inspecting patched bytes on our test page.
+        let patched = unsafe { std::slice::from_raw_parts((page.0 + 8) as *const u8, 7) };
+        assert_eq!((patched[0], &patched[5..]), (0xE9, &[0xCC, 0xCC][..]));
+        // Second install over already-patched bytes must fail cleanly with OtherCode.
+        assert!(matches!(
+            unsafe { jump_stub(page.0 + 8, epilogue, &stub) },
+            Err(DetourError::OtherCode(_))
+        ));
+
+        // Restore original bytes and confirm behavior reverts.
+        // SAFETY: idle test page.
+        unsafe { restore_bytes(page.0 + 8, epilogue) }.unwrap();
+        assert_eq!(call(100), 102);
+        // SAFETY: inspecting restored bytes on our test page.
+        let restored = unsafe { std::slice::from_raw_parts(page.0 as *const u8, function.len()) };
+        assert_eq!(restored, function);
+    }
+
+    #[test]
+    fn absolute_jump_encodes_rip_relative_indirect_jump() {
+        let target: usize = 0x1234_5678_9ABC_DEF0;
+        let bytes = absolute_jump(target);
+        assert_eq!(&bytes[..6], &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert_eq!(u64::from_le_bytes(bytes[6..].try_into().unwrap()), target as u64);
+    }
 }

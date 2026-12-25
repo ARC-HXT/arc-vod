@@ -51,7 +51,7 @@ const MOST_MOVED: u64 = 256 << 20;
 /// What an allocation of its own of `bytes` takes of the card past them.
 fn tail(bytes: u64) -> u64 {
     if bytes > PAGE {
-        bytes.next_multiple_of(PAGE) - bytes
+        bytes.checked_next_multiple_of(PAGE).map_or(0, |n| n - bytes)
     } else {
         0
     }
@@ -244,7 +244,7 @@ mod query {
             card: card.CommitLimit,
             committed: card.BytesCommitted,
             own: own.Usage,
-            moved: own.Demoted.iter().sum(),
+            moved: own.Demoted.iter().copied().fold(0u64, u64::saturating_add),
         })
     }
 }

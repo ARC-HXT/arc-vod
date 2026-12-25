@@ -5,6 +5,7 @@
 
 mod agility;
 mod batch_contexts;
+mod ccd_pair_lookup;
 mod census;
 mod copyback;
 mod evidence;
@@ -12,6 +13,8 @@ mod first_person_fov;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod interiors_pool;
+mod map_types;
 mod mips;
 mod mods;
 mod pieces;
@@ -19,6 +22,7 @@ mod rain;
 mod record_room;
 mod run;
 mod shader;
+mod spin_fixes;
 mod subrender;
 mod shader_manifest;
 mod translate;

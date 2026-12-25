@@ -614,13 +614,14 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
     let file = request.file_source().ok_or("no file for archive retry")?;
     // SAFETY: queued file requests keep the original file alive until completion.
     let entry = unsafe { &(*file).state };
+    let set = entry.handle_set();
     retry_archive(
         source,
         out,
         entry.id.as_ref().and_then(super::store::FileId::basename),
         request.offset,
-        entry.length.or_else(|| entry.file.metadata().ok().map(|m| m.len())),
-        |buf, at| read_retry(&entry.file, buf, at),
+        entry.length.or_else(|| set.file.metadata().ok().map(|m| m.len())),
+        |buf, at| read_retry(&set.file, buf, at),
     )
 }
 

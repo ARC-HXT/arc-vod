@@ -13,13 +13,23 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_BAD_UNIT, ERROR_DEVICE_REMOVED, ERROR_DEV_NOT_EXIST,
+    ERROR_FILE_INVALID, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_IO_DEVICE,
+    ERROR_MEDIA_CHANGED, ERROR_NOT_DOS_DISK, ERROR_NOT_READY, ERROR_NO_SUCH_DEVICE,
+    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_SECTOR_NOT_FOUND, ERROR_SEM_TIMEOUT,
+    ERROR_UNRECOGNIZED_VOLUME, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows_sys::Win32::Storage::FileSystem::{FILE_BEGIN, FILE_CURRENT, GetLogicalDrives};
 
 use crate::{HleExport, HleModule, hle_export};
 
@@ -260,6 +270,338 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+/// Default maximum wait for a transiently disconnected storage volume (such as
+/// a USB NVMe enclosure resetting under heavy streaming) to remount.
+const DEFAULT_RECONNECT_SECS: u64 = 60;
+const RECONNECT_POLL_MS: u64 = 250;
+
+/// Win32 errors that indicate a storage device transiently disconnected, reset,
+/// or remounted beneath an open handle.
+pub(super) fn is_device_disconnect_code(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_BAD_UNIT
+            | ERROR_NOT_READY
+            | ERROR_NOT_DOS_DISK
+            | ERROR_SECTOR_NOT_FOUND
+            | ERROR_GEN_FAILURE
+            | ERROR_DEV_NOT_EXIST
+            | ERROR_SEM_TIMEOUT
+            | ERROR_NO_SUCH_DEVICE
+            | ERROR_OPERATION_ABORTED
+            | ERROR_UNRECOGNIZED_VOLUME
+            | ERROR_FILE_INVALID
+            | ERROR_MEDIA_CHANGED
+            | ERROR_IO_DEVICE
+            | ERROR_DEVICE_REMOVED
+    )
+}
+
+/// Configured drive-reconnect wait (`LARP_DSTORAGE_RECONNECT_SECS`, default 60 s,
+/// `0` disables recovery, clamped to `0..=300` s).
+pub(super) fn reconnect_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let secs = std::env::var("LARP_DSTORAGE_RECONNECT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_RECONNECT_SECS, |s| s.min(300));
+        Duration::from_secs(secs)
+    })
+}
+
+/// Returns `true` when `wide_nul` names a drive-letter host path (`X:\...` or
+/// `\\?\X:\...`) whose drive letter is currently absent from `GetLogicalDrives()`.
+pub(super) fn drive_missing_wide(wide_nul: &[u16]) -> bool {
+    let slice = wide_nul.strip_prefix(&VERBATIM).unwrap_or(wide_nul);
+    let [letter, colon, ..] = slice else {
+        return false;
+    };
+    if *colon != u16::from(b':') {
+        return false;
+    }
+    let Ok(byte) = u8::try_from(*letter) else {
+        return false;
+    };
+    if !byte.is_ascii_alphabetic() {
+        return false;
+    }
+    let idx = (byte.to_ascii_uppercase() - b'A') as u32;
+    // SAFETY: no arguments.
+    (unsafe { GetLogicalDrives() } >> idx) & 1 == 0
+}
+
+/// Resolves a title wide path (translating virtual drives) into an owned
+/// NUL-terminated UTF-16 host path suitable for reopening after a drive reset.
+pub(super) fn resolve_wide_path(path: *const u16) -> Option<Vec<u16>> {
+    if path.is_null() {
+        return None;
+    }
+    let w = wide(path);
+    if let Some(rewritten) = w.1 {
+        return Some(rewritten);
+    }
+    // SAFETY: `path` is a NUL-terminated UTF-16 string within `PATH_CAP`.
+    unsafe {
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len + 1);
+        out.extend_from_slice(std::slice::from_raw_parts(path, len));
+        out.push(0);
+        Some(out)
+    }
+}
+
+/// Opens a resolved host path read-only (`GENERIC_READ`, `FILE_SHARE_READ`,
+/// `OPEN_EXISTING`), waiting up to [`reconnect_timeout`] if the underlying
+/// volume momentarily disappeared.
+pub(super) fn open_readonly_wide_with_retry(
+    host_path: &[u16],
+    share: u32,
+    flags: u32,
+    hint: &str,
+) -> (Handle, u32) {
+    use windows_sys::Win32::Foundation::GetLastError;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    let create = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle);
+    let handle = create(
+        host_path.as_ptr(),
+        GENERIC_READ,
+        share,
+        std::ptr::null(),
+        OPEN_EXISTING,
+        flags,
+        std::ptr::null_mut(),
+    );
+    if handle != INVALID_HANDLE_VALUE {
+        return (handle, 0);
+    }
+    // SAFETY: plain call right after failed CreateFileW.
+    let mut err = unsafe { GetLastError() };
+    let timeout = reconnect_timeout();
+    let transient_open = !timeout.is_zero()
+        && (is_device_disconnect_code(err)
+            || (matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_ACCESS_DENIED)
+                && drive_missing_wide(host_path)));
+    if !transient_open {
+        return (handle, err);
+    }
+    let started = Instant::now();
+    tracing::warn!(
+        archive = hint,
+        win32_error = err,
+        timeout_s = timeout.as_secs(),
+        "storage: volume offline while opening read-only file; waiting for reconnect"
+    );
+    let mut present_permanent_streak = 0u32;
+    while started.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(RECONNECT_POLL_MS));
+        let retry = create(
+            host_path.as_ptr(),
+            GENERIC_READ,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        );
+        if retry != INVALID_HANDLE_VALUE && !retry.is_null() {
+            tracing::warn!(
+                archive = hint,
+                elapsed_ms = started.elapsed().as_millis(),
+                "storage: volume reconnected; reopened read-only file"
+            );
+            return (retry, 0);
+        }
+        // SAFETY: plain call right after failed CreateFileW.
+        err = unsafe { GetLastError() };
+        if !is_device_disconnect_code(err) && !drive_missing_wide(host_path) {
+            present_permanent_streak += 1;
+            if present_permanent_streak >= 8 {
+                break;
+            }
+        } else {
+            present_permanent_streak = 0;
+        }
+    }
+    tracing::error!(
+        archive = hint,
+        win32_error = err,
+        elapsed_ms = started.elapsed().as_millis(),
+        "storage: timed out waiting for disconnected volume during open"
+    );
+    (INVALID_HANDLE_VALUE, err)
+}
+
+// Tracked read-only title handles opened on virtual drives (e.g. `G:\...`).
+// A 1024-bucket refcounted bloom keeps non-file `CloseHandle` / `SetFilePointer`
+// on a single atomic load with zero locks.
+const TRACKED_BUCKET_MASK: usize = 1023;
+static TRACKED_BUCKETS: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+static RECOVERED_SHADOWS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_TRACKED_ID: AtomicU64 = AtomicU64::new(1);
+static READONLY_FILES: OnceLock<RwLock<HashMap<usize, TrackedReadOnly>>> = OnceLock::new();
+
+struct TrackedReadOnly {
+    id: u64,
+    host_path: Vec<u16>,
+    share: u32,
+    flags: u32,
+    offset: u64,
+    shadow: Option<usize>,
+}
+
+#[inline]
+fn handle_bucket(handle: usize) -> usize {
+    ((handle >> 2) ^ (handle >> 12)) & TRACKED_BUCKET_MASK
+}
+
+#[inline]
+fn maybe_tracked(handle: Handle) -> bool {
+    let key = handle as usize;
+    key != 0
+        && handle != INVALID_HANDLE_VALUE
+        && TRACKED_BUCKETS[handle_bucket(key)].load(Ordering::Acquire) != 0
+}
+
+fn readonly_map() -> &'static RwLock<HashMap<usize, TrackedReadOnly>> {
+    READONLY_FILES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn is_readonly_existing(access: u32, disposition: u32) -> bool {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const DELETE: u32 = 0x0001_0000;
+    const OPEN_EXISTING: u32 = 3;
+    disposition == OPEN_EXISTING
+        && (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE) == 0)
+}
+
+fn track_readonly(handle: Handle, host_path: Vec<u16>, share: u32, flags: u32) {
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return;
+    }
+    let key = handle as usize;
+    let id = NEXT_TRACKED_ID.fetch_add(1, Ordering::Relaxed);
+    let displaced_shadow = {
+        let mut map = readonly_map().write().unwrap_or_else(|e| e.into_inner());
+        let prev = map.insert(
+            key,
+            TrackedReadOnly {
+                id,
+                host_path,
+                share,
+                flags,
+                offset: 0,
+                shadow: None,
+            },
+        );
+        if prev.is_none() {
+            TRACKED_BUCKETS[handle_bucket(key)].fetch_add(1, Ordering::Release);
+            None
+        } else if let Some(old) = prev
+            && let Some(shadow) = old.shadow
+        {
+            RECOVERED_SHADOWS.fetch_sub(1, Ordering::AcqRel);
+            Some(shadow)
+        } else {
+            None
+        }
+    };
+    if let Some(shadow) = displaced_shadow {
+        let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+        close(shadow as Handle);
+    }
+}
+
+fn active_handle_for(handle: Handle) -> Handle {
+    if RECOVERED_SHADOWS.load(Ordering::Acquire) == 0 || !maybe_tracked(handle) {
+        return handle;
+    }
+    let map = readonly_map().read().unwrap_or_else(|e| e.into_inner());
+    map.get(&(handle as usize))
+        .and_then(|entry| entry.shadow)
+        .map_or(handle, |s| s as Handle)
+}
+
+fn recover_tracked_handle(orig: Handle, failed_active: Handle, sync_seek: bool) -> Option<Handle> {
+    if !maybe_tracked(orig) || reconnect_timeout().is_zero() {
+        return None;
+    }
+    let (snap_id, host_path, share, flags, offset) = {
+        let map = readonly_map().read().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(&(orig as usize))?;
+        if let Some(cur) = entry.shadow
+            && cur != failed_active as usize
+        {
+            return Some(cur as Handle);
+        }
+        (entry.id, entry.host_path.clone(), entry.share, entry.flags, entry.offset)
+    };
+    let name = String::from_utf16_lossy(&host_path[..host_path.len().saturating_sub(1)]);
+    let hint = name.rsplit(['\\', '/']).next().unwrap_or(&name);
+    let (fresh, _) = open_readonly_wide_with_retry(&host_path, share, flags, hint);
+    if fresh == INVALID_HANDLE_VALUE || fresh.is_null() {
+        return None;
+    }
+    if sync_seek {
+        let set_ptr = host!("kernel32.dll", "SetFilePointerEx": extern "system" fn(Handle, i64, *mut i64, u32) -> i32);
+        let mut landed = 0i64;
+        if set_ptr(fresh, offset as i64, &mut landed, FILE_BEGIN) == 0 {
+            let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+            close(fresh);
+            return None;
+        }
+    }
+    let mut map = readonly_map().write().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&(orig as usize)) else {
+        drop(map);
+        let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+        close(fresh);
+        return None;
+    };
+    // Guard against ABA handle reuse if `orig` was closed and reallocated while we waited.
+    if entry.id != snap_id {
+        drop(map);
+        let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+        close(fresh);
+        return None;
+    }
+    if let Some(cur) = entry.shadow
+        && cur != failed_active as usize
+    {
+        drop(map);
+        let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+        close(fresh);
+        return Some(cur as Handle);
+    }
+    let old_shadow = entry.shadow.replace(fresh as usize);
+    if old_shadow.is_none() {
+        RECOVERED_SHADOWS.fetch_add(1, Ordering::AcqRel);
+    }
+    drop(map);
+    if let Some(old) = old_shadow {
+        let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+        close(old as Handle);
+    }
+    Some(fresh)
+}
+
+fn query_file_offset(handle: Handle) -> Option<u64> {
+    let set_ptr = host!("kernel32.dll", "SetFilePointerEx": extern "system" fn(Handle, i64, *mut i64, u32) -> i32);
+    let mut pos = 0i64;
+    if set_ptr(handle, 0, &mut pos, FILE_CURRENT) != 0 && pos >= 0 {
+        Some(pos as u64)
+    } else {
+        None
+    }
+}
+
 // kernel32 and its file API sets.
 
 pub extern "system" fn CreateFileW(
@@ -271,7 +613,23 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    use windows_sys::Win32::Foundation::SetLastError;
     let p = wide(path);
+    let readonly_virtual = p.1.is_some() && is_readonly_existing(access, disposition) && security.is_null() && template.is_null();
+    if readonly_virtual
+        && let Some(host_path) = p.1
+    {
+        let name = String::from_utf16_lossy(&host_path[..host_path.len().saturating_sub(1)]);
+        let hint = name.rsplit(['\\', '/']).next().unwrap_or(&name);
+        let (handle, err) = open_readonly_wide_with_retry(&host_path, share, flags, hint);
+        if handle != INVALID_HANDLE_VALUE {
+            track_readonly(handle, host_path, share, flags);
+        } else {
+            // SAFETY: preserve Win32 error for the title.
+            unsafe { SetLastError(err) };
+        }
+        return handle;
+    }
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -292,8 +650,21 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    use windows_sys::Win32::Foundation::SetLastError;
     match narrow(path) {
         Some(p) => {
+            if is_readonly_existing(access, disposition) && security.is_null() && template.is_null() {
+                let name = String::from_utf16_lossy(&p[..p.len().saturating_sub(1)]);
+                let hint = name.rsplit(['\\', '/']).next().unwrap_or(&name);
+                let (handle, err) = open_readonly_wide_with_retry(&p, share, flags, hint);
+                if handle != INVALID_HANDLE_VALUE {
+                    track_readonly(handle, p, share, flags);
+                } else {
+                    // SAFETY: preserve Win32 error for the title.
+                    unsafe { SetLastError(err) };
+                }
+                return handle;
+            }
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -326,7 +697,21 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    use windows_sys::Win32::Foundation::SetLastError;
     let p = wide(path);
+    if is_readonly_existing(access, disposition)
+        && params.is_null()
+        && let Some(host_path) = p.1
+    {
+        let (handle, err) = open_readonly_wide_with_retry(&host_path, share, 0, "CreateFile2");
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: restore exact Win32 error for caller.
+            unsafe { SetLastError(err) };
+        } else {
+            track_readonly(handle, host_path, share, 0);
+        }
+        return handle;
+    }
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -541,22 +926,47 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    let read_fn = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
-    let (done, error) = {
+    let mut active = active_handle_for(file);
+    let (mut done, mut error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
         // takes a view under these bytes away meanwhile (a view is taken
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
+        let done = read_fn(active, buffer, len, read, overlapped);
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
+    // If a read-only virtual-drive handle failed because the underlying USB/NVMe
+    // volume momentarily disconnected, wait for reconnect and retry on a shadow handle.
+    if done == 0 && is_device_disconnect_code(error) && maybe_tracked(file) {
+        let sync_seek = overlapped.is_null();
+        if let Some(fresh) = recover_tracked_handle(file, active, sync_seek) {
+            active = fresh;
+            let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
+            done = read_fn(active, buffer, len, read, overlapped);
+            // SAFETY: plain call.
+            error = unsafe { GetLastError() };
+        }
+    }
+    if done != 0 && overlapped.is_null() && maybe_tracked(file) {
+        let queried = query_file_offset(active);
+        let fallback_delta = if read.is_null() {
+            0
+        } else {
+            // SAFETY: caller provided writable `read` out-pointer and `ReadFile` succeeded.
+            u64::from(unsafe { *read })
+        };
+        let mut map = readonly_map().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&(file as usize)) {
+            entry.offset = queried.unwrap_or_else(|| entry.offset.saturating_add(fallback_delta));
+        }
+    }
     // An overlapped read still under way gets its bytes later, and nothing
     // here sees it end: its consumers are told now, before the bytes are in.
     // The title's callers read synchronously, so any such read says that
@@ -578,6 +988,171 @@ pub extern "system" fn ReadFile(
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
     done
+}
+
+pub extern "system" fn SetFilePointerEx(
+    file: Handle,
+    distance: i64,
+    new_ptr: *mut i64,
+    method: u32,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let f = host!("kernel32.dll", "SetFilePointerEx": extern "system" fn(Handle, i64, *mut i64, u32) -> i32);
+    if !maybe_tracked(file) {
+        return f(file, distance, new_ptr, method);
+    }
+    let active = active_handle_for(file);
+    let mut landed = 0i64;
+    let out = if new_ptr.is_null() { &mut landed } else { new_ptr };
+    let mut ok = f(active, distance, out, method);
+    if ok == 0 {
+        // SAFETY: plain call right after failed SetFilePointerEx.
+        let err = unsafe { GetLastError() };
+        if is_device_disconnect_code(err)
+            && let Some(fresh) = recover_tracked_handle(file, active, true)
+        {
+            ok = f(fresh, distance, out, method);
+        } else {
+            // SAFETY: preserve original error.
+            unsafe { SetLastError(err) };
+        }
+    }
+    if ok != 0 {
+        // SAFETY: `out` is valid and written by successful `SetFilePointerEx`.
+        let pos = unsafe { *out }.max(0) as u64;
+        let mut map = readonly_map().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&(file as usize)) {
+            entry.offset = pos;
+        }
+    }
+    ok
+}
+
+pub extern "system" fn SetFilePointer(
+    file: Handle,
+    distance_low: i32,
+    distance_high: *mut i32,
+    method: u32,
+) -> u32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
+    let f = host!("kernel32.dll", "SetFilePointer": extern "system" fn(Handle, i32, *mut i32, u32) -> u32);
+    if !maybe_tracked(file) {
+        return f(file, distance_low, distance_high, method);
+    }
+    let mut active = active_handle_for(file);
+    let mut high_in = if distance_high.is_null() {
+        0
+    } else {
+        // SAFETY: caller supplied `distance_high`.
+        unsafe { *distance_high }
+    };
+    let mut low = f(active, distance_low, distance_high, method);
+    // SAFETY: plain call.
+    let mut err = unsafe { GetLastError() };
+    if low == INVALID_SET_FILE_POINTER && err != 0 && is_device_disconnect_code(err) {
+        if let Some(fresh) = recover_tracked_handle(file, active, true) {
+            active = fresh;
+            if !distance_high.is_null() {
+                // SAFETY: restore caller's input high dword before retry.
+                unsafe { *distance_high = high_in };
+            }
+            low = f(active, distance_low, distance_high, method);
+            // SAFETY: plain call.
+            err = unsafe { GetLastError() };
+        } else {
+            // SAFETY: preserve error.
+            unsafe { SetLastError(err) };
+        }
+    }
+    if low != INVALID_SET_FILE_POINTER || err == 0 {
+        let pos = if !distance_high.is_null() {
+            // SAFETY: updated by successful SetFilePointer.
+            high_in = unsafe { *distance_high };
+            (u64::from(high_in as u32) << 32) | u64::from(low)
+        } else {
+            // Query full 64-bit position so >4 GiB files never truncate when `distance_high` is null.
+            let pos = query_file_offset(active).unwrap_or_else(|| u64::from(low));
+            // SAFETY: restore caller-visible last error (`NO_ERROR` on success).
+            unsafe { SetLastError(err) };
+            pos
+        };
+        let mut map = readonly_map().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&(file as usize)) {
+            entry.offset = pos;
+        }
+    }
+    low
+}
+
+pub extern "system" fn GetFileSizeEx(file: Handle, size: *mut i64) -> i32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let f = host!("kernel32.dll", "GetFileSizeEx": extern "system" fn(Handle, *mut i64) -> i32);
+    let active = active_handle_for(file);
+    let ok = f(active, size);
+    if ok == 0 && maybe_tracked(file) {
+        // SAFETY: plain call.
+        let err = unsafe { GetLastError() };
+        if is_device_disconnect_code(err)
+            && let Some(fresh) = recover_tracked_handle(file, active, true)
+        {
+            return f(fresh, size);
+        }
+        // SAFETY: preserve error.
+        unsafe { SetLastError(err) };
+    }
+    ok
+}
+
+pub extern "system" fn GetFileSize(file: Handle, high: *mut u32) -> u32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    const INVALID_FILE_SIZE: u32 = u32::MAX;
+    let f = host!("kernel32.dll", "GetFileSize": extern "system" fn(Handle, *mut u32) -> u32);
+    let active = active_handle_for(file);
+    let low = f(active, high);
+    if low == INVALID_FILE_SIZE && maybe_tracked(file) {
+        // SAFETY: plain call.
+        let err = unsafe { GetLastError() };
+        if err != 0
+            && is_device_disconnect_code(err)
+            && let Some(fresh) = recover_tracked_handle(file, active, true)
+        {
+            return f(fresh, high);
+        }
+        // SAFETY: preserve error.
+        unsafe { SetLastError(err) };
+    }
+    low
+}
+
+pub extern "system" fn CloseHandle(handle: Handle) -> i32 {
+    let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
+    if maybe_tracked(handle) {
+        let key = handle as usize;
+        // Avoid taking the exclusive write lock on bloom-bucket collisions for unrelated handles.
+        let present = readonly_map()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key);
+        if present {
+            let shadow_to_close = {
+                let mut map = readonly_map().write().unwrap_or_else(|e| e.into_inner());
+                map.remove(&key).and_then(|entry| {
+                    TRACKED_BUCKETS[handle_bucket(key)].fetch_sub(1, Ordering::AcqRel);
+                    if let Some(shadow) = entry.shadow {
+                        RECOVERED_SHADOWS.fetch_sub(1, Ordering::AcqRel);
+                        Some(shadow)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(shadow) = shadow_to_close {
+                close(shadow as Handle);
+            }
+        }
+    }
+    close(handle)
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -776,6 +1351,7 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-file-*",
+            "api-ms-win-core-handle-*",
             "api-ms-win-core-processenvironment-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
@@ -785,6 +1361,11 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
+            hle_export!(SetFilePointerEx),
+            hle_export!(SetFilePointer),
+            hle_export!(GetFileSizeEx),
+            hle_export!(GetFileSize),
+            hle_export!(CloseHandle),
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),

@@ -27,7 +27,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
@@ -132,37 +132,33 @@ type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
     // SAFETY: the title passes a NUL-terminated path.
     let name = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
+    let archive = basename(&name).to_owned();
+    let Some(host_path) = super::files::resolve_wide_path(path) else {
+        return E_INVALIDARG;
+    };
+    let (handle, err) = super::files::open_readonly_wide_with_retry(&host_path, FILE_SHARE_READ, 0, &archive);
     if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(archive = basename(&name), %error, "dstorage: opening a file failed");
+        let error = std::io::Error::from_raw_os_error(err as i32);
+        tracing::warn!(archive = %archive, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(archive = basename(&name), iid = iid_text(iid), "dstorage: file opened");
+    tracing::debug!(archive = %archive, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new_with_path(file, id, Some(host_path), archive),
+    );
     put(out, file)
 }
 
@@ -295,53 +291,42 @@ thread_local! {
     static READER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 1)) };
 }
 
-struct File {
-    file: std::fs::File,
-    // FILE_SHARE_READ excludes writers for this open. Keep the length off
-    // the workers' hot path along with the store's file identity.
-    length: Option<u64>,
+/// One generation of open OS handles for a `dstorage::File`. Swapped
+/// atomically when a transiently disconnected volume (e.g. USB NVMe enclosure)
+/// remounts so in-flight and future reads recover without faulting the title.
+pub(super) struct HandleSet {
+    epoch: u64,
+    pub(super) file: std::fs::File,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     slots: OnceLock<Box<[OnceLock<Option<std::fs::File>>]>>,
-    // inflate_cache tests inject a damaged first read and retry on the original.
-    #[cfg(test)]
-    readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
-    /// What the decoded-result store knows it by (`None`: its size and
-    /// time could not be read; nothing of it is stored).
-    id: Option<store::FileId>,
-    // Drop the handles before reclaiming decoded blocks for this open.
-    generation: inflate_cache::Generation,
 }
 
-impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+impl HandleSet {
+    fn new(epoch: u64, file: std::fs::File) -> Self {
         Self {
-            generation: inflate_cache::Generation::new(),
-            length: file.metadata().ok().map(|m| m.len()),
+            epoch,
             file,
             slots: OnceLock::new(),
-            #[cfg(test)]
-            readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
-            id,
         }
     }
 
-    fn reader(&self) -> &std::fs::File {
+    fn reader(&self, parent: &File) -> &std::fs::File {
         let (slot, count) = READER_SLOT.get();
         let slots = self
             .slots
             .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
         slots
             .get(slot)
-            .and_then(|reader| reader.get_or_init(|| self.reopen()).as_ref())
+            .and_then(|reader| reader.get_or_init(|| self.reopen(parent)).as_ref())
             .unwrap_or(&self.file)
     }
 
-    fn reopen(&self) -> Option<std::fs::File> {
+    fn reopen(&self, _parent: &File) -> Option<std::fs::File> {
         #[cfg(test)]
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        if let Some(reader) = _parent.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
         if self.no_readers.load(Ordering::Relaxed) {
@@ -359,8 +344,200 @@ impl File {
             }
             return None;
         }
-        // SAFETY: freshly opened handle owned exclusively by this `File`.
+        // SAFETY: freshly opened handle owned exclusively by this `HandleSet`.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+}
+
+/// Limits concurrent disk reads for 15 s right after a USB/storage reconnect
+/// so a freshly reset bridge (e.g. RTL9210) is not slammed straight back into
+/// a second disconnect. Zero cost when no disconnect has occurred.
+const RECONNECT_COOLDOWN_MS: u64 = 15_000;
+const RECONNECT_SLOW_CONCURRENCY: usize = 2;
+static RECONNECT_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static RECONNECT_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+static RECONNECT_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn reconnect_now_ms() -> u64 {
+    let start = RECONNECT_CLOCK_START.get_or_init(Instant::now);
+    start.elapsed().as_millis() as u64
+}
+
+fn note_reconnect_cooldown() {
+    let until = reconnect_now_ms().saturating_add(RECONNECT_COOLDOWN_MS);
+    RECONNECT_COOLDOWN_UNTIL_MS.fetch_max(until, Ordering::Release);
+}
+
+struct SlowStartPermit(bool);
+
+impl SlowStartPermit {
+    #[inline]
+    fn acquire() -> Self {
+        let until = RECONNECT_COOLDOWN_UNTIL_MS.load(Ordering::Acquire);
+        if until == 0 || reconnect_now_ms() >= until {
+            return Self(false);
+        }
+        let mut active = RECONNECT_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= RECONNECT_SLOW_CONCURRENCY {
+            let cur_until = RECONNECT_COOLDOWN_UNTIL_MS.load(Ordering::Acquire);
+            let now = reconnect_now_ms();
+            if cur_until == 0 || now >= cur_until {
+                return Self(false);
+            }
+            let wait = Duration::from_millis((cur_until - now).min(250));
+            let (guard, _) = RECONNECT_GATE
+                .1
+                .wait_timeout(active, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+        }
+        *active += 1;
+        Self(true)
+    }
+}
+
+impl Drop for SlowStartPermit {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut active = RECONNECT_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            RECONNECT_GATE.1.notify_one();
+        }
+    }
+}
+
+struct File {
+    handles: RwLock<Arc<HandleSet>>,
+    // FILE_SHARE_READ excludes writers for this open. Keep the length off
+    // the workers' hot path along with the store's file identity.
+    length: Option<u64>,
+    /// Resolved NUL-terminated UTF-16 host path for transparent reopen after a
+    /// transient USB/NVMe volume disconnect (`None` for synthetic test files).
+    host_path: Option<Vec<u16>>,
+    archive: String,
+    recover: Mutex<()>,
+    // inflate_cache tests inject a damaged first read and retry on the original.
+    #[cfg(test)]
+    readers: Mutex<Vec<std::fs::File>>,
+    /// What the decoded-result store knows it by (`None`: its size and
+    /// time could not be read; nothing of it is stored).
+    id: Option<store::FileId>,
+    // Drop the handles before reclaiming decoded blocks for this open.
+    generation: inflate_cache::Generation,
+}
+
+impl File {
+    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        Self::new_with_path(file, id, None, String::new())
+    }
+
+    fn new_with_path(
+        file: std::fs::File,
+        id: Option<store::FileId>,
+        host_path: Option<Vec<u16>>,
+        archive: String,
+    ) -> Self {
+        Self {
+            generation: inflate_cache::Generation::new(),
+            length: file.metadata().ok().map(|m| m.len()),
+            handles: RwLock::new(Arc::new(HandleSet::new(0, file))),
+            host_path,
+            archive,
+            recover: Mutex::new(()),
+            #[cfg(test)]
+            readers: Mutex::new(Vec::new()),
+            id,
+        }
+    }
+
+    pub(super) fn handle_set(&self) -> Arc<HandleSet> {
+        Arc::clone(&self.handles.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Waits for a transiently disconnected drive to remount and swaps in a
+    /// fresh [`HandleSet`] for this read-only archive. Concurrent workers
+    /// serialize on `self.recover` and share the first worker's reopened handle.
+    fn recover_handles(&self, failed_epoch: u64, error: &std::io::Error) -> Option<Arc<HandleSet>> {
+        let host_path = self.host_path.as_deref()?;
+        let timeout = super::files::reconnect_timeout();
+        if timeout.is_zero() {
+            return None;
+        }
+        let _guard = self.recover.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.handle_set();
+        if current.epoch != failed_epoch {
+            return Some(current);
+        }
+        let started = Instant::now();
+        tracing::warn!(
+            archive = %self.archive,
+            %error,
+            epoch = failed_epoch,
+            timeout_s = timeout.as_secs(),
+            "dstorage: storage device disconnected; waiting for volume to reconnect"
+        );
+        const FILE_SHARE_READ: u32 = 1;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        let create = super::files::host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, *mut c_void) -> *mut c_void);
+        let mut present_permanent_streak = 0u32;
+        while started.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(250));
+            let handle = create(
+                host_path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle.is_null() || handle as isize == -1 {
+                // SAFETY: plain call right after failed CreateFileW.
+                let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                if !super::files::is_device_disconnect_code(err)
+                    && !super::files::drive_missing_wide(host_path)
+                {
+                    present_permanent_streak += 1;
+                    if present_permanent_streak >= 8 {
+                        break;
+                    }
+                } else {
+                    present_permanent_streak = 0;
+                }
+                continue;
+            }
+            // SAFETY: freshly opened handle exclusively owned by us.
+            let fresh = unsafe { std::fs::File::from_raw_handle(handle) };
+            if let Some(expected_len) = self.length
+                && let Ok(meta) = fresh.metadata()
+                && meta.len() != expected_len
+            {
+                tracing::error!(
+                    archive = %self.archive,
+                    expected_len,
+                    actual_len = meta.len(),
+                    "dstorage: reopened archive size mismatch; refusing recovery"
+                );
+                return None;
+            }
+            let next = Arc::new(HandleSet::new(failed_epoch.saturating_add(1), fresh));
+            *self.handles.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&next);
+            note_reconnect_cooldown();
+            tracing::warn!(
+                archive = %self.archive,
+                elapsed_ms = started.elapsed().as_millis(),
+                epoch = next.epoch,
+                "dstorage: storage device reconnected; reopened archive and resumed streaming"
+            );
+            return Some(next);
+        }
+        tracing::error!(
+            archive = %self.archive,
+            elapsed_ms = started.elapsed().as_millis(),
+            "dstorage: timed out waiting for disconnected archive to reconnect"
+        );
+        None
     }
 }
 
@@ -2303,11 +2480,26 @@ fn check_file_range(request: &Request) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let file_len = match state.length {
         Some(len) => len,
-        None => state
-            .file
-            .metadata()
-            .map_err(|error| fail_with_read(request, from_win32(&error), "querying file length", Some(0)))?
-            .len(),
+        None => {
+            let mut set = state.handle_set();
+            match set.file.metadata() {
+                Ok(meta) => meta.len(),
+                Err(error) if is_device_disconnect_error(&error) => {
+                    if let Some(fresh) = state.recover_handles(set.epoch, &error) {
+                        set = fresh;
+                        set.file
+                            .metadata()
+                            .map_err(|e| fail_with_read(request, from_win32(&e), "querying file length", Some(0)))?
+                            .len()
+                    } else {
+                        return Err(fail_with_read(request, from_win32(&error), "querying file length", Some(0)));
+                    }
+                }
+                Err(error) => {
+                    return Err(fail_with_read(request, from_win32(&error), "querying file length", Some(0)));
+                }
+            }
+        }
     };
     if request
         .offset
@@ -2359,7 +2551,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let result = read_exact_at(entry.reader(), out, request.offset);
+    let result = read_exact_from_file(entry, out, request.offset);
     result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
 }
 
@@ -2402,10 +2594,23 @@ fn note_transient_retry(error: &std::io::Error) {
     }
 }
 
-/// The range has already been checked against the file length. Report the
-/// actual prefix read on error, never the size of the allocated buffer.
+/// Maximum drive-disconnect recoveries allowed within one single read request.
+const MAX_DISCONNECT_RECOVERIES: usize = 8;
+
+fn is_device_disconnect_error(error: &std::io::Error) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(|code| super::files::is_device_disconnect_code(code as u32))
+}
+
+/// Reads `out` from `file` starting at `offset` (used by `inflate_cache`
+/// retry and unit tests where a bare host `std::fs::File` is supplied).
 #[inline]
-fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+pub(super) fn read_exact_at(
+    file: &std::fs::File,
+    out: &mut [u8],
+    offset: u64,
+) -> Result<(), (usize, HRESULT)> {
     read_exact_with(
         out,
         offset,
@@ -2415,19 +2620,59 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
     )
 }
 
+/// Reads `out` from `entry` starting at `offset`, transparently recovering and
+/// reopening the archive if the underlying USB/NVMe volume momentarily drops.
+/// The post-reconnect slow-start permit is acquired only around individual
+/// kernel reads so reconnect sleeps never starve healthy drives.
+#[inline]
+fn read_exact_from_file(entry: &File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    let mut set = entry.handle_set();
+    read_exact_with_recovery(
+        out,
+        offset,
+        |buf, at| {
+            let _permit = SlowStartPermit::acquire();
+            set.reader(entry).seek_read(buf, at)
+        },
+        inflate_cache::release_decoded,
+        |err| {
+            let Some(fresh) = entry.recover_handles(set.epoch, err) else {
+                return false;
+            };
+            set = fresh;
+            true
+        },
+        std::thread::sleep,
+    )
+}
+
 // Recovery and regression cases adapted from Elijah-J, vodka PR #2619,
-// extended with bounded backoff for transient Windows resource errors.
+// extended with bounded backoff for transient Windows resource errors and
+// transparent volume-reconnect recovery for USB/NVMe drive drops.
 #[inline]
 fn read_exact_with(
     out: &mut [u8],
     offset: u64,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+    wait: impl FnMut(Duration),
+) -> Result<(), (usize, HRESULT)> {
+    read_exact_with_recovery(out, offset, read, release, |_| false, wait)
+}
+
+#[inline]
+fn read_exact_with_recovery(
+    out: &mut [u8],
+    offset: u64,
     mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     release: impl FnOnce(),
+    mut recover: impl FnMut(&std::io::Error) -> bool,
     mut wait: impl FnMut(Duration),
 ) -> Result<(), (usize, HRESULT)> {
     let mut done = 0;
     let mut reclaim = Some(release);
     let mut waited = 0;
+    let mut recovered = 0;
     while done < out.len() {
         match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
@@ -2443,6 +2688,16 @@ fn read_exact_with(
                     note_transient_retry(&error);
                     wait(Duration::from_millis(RETRY_WAITS_MS[waited]));
                     waited += 1;
+                } else {
+                    return Err((done, from_win32(&error)));
+                }
+            }
+            // Storage volume momentarily disconnected or reset (e.g. RTL9210 USB
+            // bridge reset under streaming load returning ERROR_NO_SUCH_DEVICE).
+            // Wait for the volume to remount, swap to a fresh handle, and resume.
+            Err(error) if is_device_disconnect_error(&error) => {
+                if recovered < MAX_DISCONNECT_RECOVERIES && recover(&error) {
+                    recovered += 1;
                 } else {
                     return Err((done, from_win32(&error)));
                 }
@@ -4130,9 +4385,10 @@ mod queue_tests {
         std::thread::scope(|scope| {
             let worker = |slot| {
                 READER_SLOT.set((slot, 2));
-                let reader = file.reader();
-                assert!(std::ptr::eq(reader, file.reader()));
-                assert_ne!(reader.as_raw_handle(), file.file.as_raw_handle());
+                let set = file.handle_set();
+                let reader = set.reader(&file);
+                assert!(std::ptr::eq(reader, set.reader(&file)));
+                assert_ne!(reader.as_raw_handle(), set.file.as_raw_handle());
                 reader.as_raw_handle() as usize
             };
             let first = scope.spawn(move || worker(0));
@@ -4141,6 +4397,81 @@ mod queue_tests {
         });
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn disconnect_error_triggers_recovery_and_completes_read() {
+        let mut out = [0u8; 8];
+        let mut calls = 0usize;
+        let mut recoveries = 0usize;
+        let result = read_exact_with_recovery(
+            &mut out,
+            100,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 100);
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    // Simulate USB enclosure surprise removal (`ERROR_NO_SUCH_DEVICE` = 433 / 0x1B1).
+                    2 => Err(std::io::Error::from_raw_os_error(433)),
+                    // After volume remount + fresh handle, reading resumes seamlessly at offset 103.
+                    3 => {
+                        assert_eq!(at, 103);
+                        buf[..5].copy_from_slice(b"defgh");
+                        Ok(5)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            || panic!("disconnect error must not trigger OOM cache release"),
+            |err| {
+                assert_eq!(err.raw_os_error(), Some(433));
+                recoveries += 1;
+                true
+            },
+            |_| panic!("disconnect recovery handles its own polling"),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(recoveries, 1);
+        assert_eq!(&out, b"abcdefgh");
+    }
+
+    #[test]
+    fn disconnect_recovery_fails_cleanly_when_volume_never_returns() {
+        let mut out = [0u8; 4];
+        let mut recoveries = 0usize;
+        let result = read_exact_with_recovery(
+            &mut out,
+            0,
+            |_, _| Err(std::io::Error::from_raw_os_error(433)),
+            || panic!("unexpected cache release"),
+            |_| {
+                recoveries += 1;
+                false
+            },
+            |_| {},
+        );
+        assert_eq!(recoveries, 1);
+        assert_eq!(result, Err((0, 0x8007_01b1_u32 as i32)));
+    }
+
+    #[test]
+    fn disconnect_code_classification_covers_usb_resets() {
+        for code in [20, 21, 31, 55, 121, 433, 995, 1006, 1110, 1117, 1617] {
+            assert!(
+                is_device_disconnect_error(&std::io::Error::from_raw_os_error(code)),
+                "expected win32 code {code} to classify as disconnect"
+            );
+        }
+        for code in [2, 3, 5, 8, 14, 38, 87] {
+            assert!(
+                !is_device_disconnect_error(&std::io::Error::from_raw_os_error(code)),
+                "did not expect win32 code {code} to classify as disconnect"
+            );
+        }
     }
 
     #[test]

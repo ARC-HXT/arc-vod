@@ -377,7 +377,14 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
-    unsafe { crate::batch_contexts::install(&hash, image.base()) };
+    unsafe {
+        let image_size = image.info().size_of_image as usize;
+        crate::batch_contexts::install(&hash, image.base());
+        crate::interiors_pool::install(&hash, image.base(), image_size);
+        crate::map_types::install(&hash, image.base(), image_size);
+        crate::ccd_pair_lookup::install(&hash, image.base(), image_size);
+        crate::spin_fixes::install(&hash, image.base(), image_size);
+    };
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
