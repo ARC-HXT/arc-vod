@@ -19275,7 +19275,7 @@ impl HostList {
         if !self.has_dirty(DIRTY_CARD_FILLS) {
             return None;
         }
-        let (batch, slots) = self.record.session().prelude_constants(|c| {
+        let (mut batch, slots) = self.record.session().prelude_constants(|c| {
             if c.pending.copies.is_empty() {
                 return None;
             }
