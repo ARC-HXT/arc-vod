@@ -287,6 +287,13 @@ enum Command {
     Nvprofile,
 }
 
+impl Command {
+    /// Whether this starts the title: only `run` with `--execute` does.
+    fn starts_title(&self) -> bool {
+        matches!(self, Command::Run { execute: true, .. })
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -302,6 +309,14 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    let cli = Cli::try_parse();
+    // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
+    // Keep its place before the log's thread, the mods, the title's images
+    // and the drivers can take it. Nothing but a run of the title needs it.
+    let low_memory = cli
+        .as_ref()
+        .is_ok_and(|cli| cli.command.starts_title())
+        .then(larp_hle::modules::xmem::reserve_low4g_cushion);
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
     struct LogFlushGuard;
@@ -333,9 +348,12 @@ fn main() -> Result<()> {
         build = std::hint::black_box(BUILD_ID),
         "vodka build"
     );
+    if let Some(low_memory) = low_memory {
+        low_memory.log("at the start");
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    let cli = cli.unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });

@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 
 /// Scheduled looks, independent of uncached pipeline notifications.
 const LOOKS: u32 = 5;
-const PIECE: usize = 16 << 20;
+const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 const LARGE_VIEW: usize = 1 << 30;
 
@@ -30,6 +30,11 @@ static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
 // RAM ran out during a bulk build ([`pressure_now`]), and a pass is running.
 static CRITICAL: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
+const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
+static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
+/// When the worker's cooldown ends ([`BurstTimer::cool_down`]).
+static RESTED_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn adaptive() -> bool {
     WORKER.get().is_some()
@@ -88,6 +93,56 @@ fn request_retrim(preloading: bool) -> bool {
     true
 }
 
+fn try_request_pressure_retrim(
+    preloading: bool,
+    headroom: Option<(u64, u64)>,
+    now_ms: u64,
+    last_ms: &AtomicU64,
+) -> bool {
+    if preloading {
+        return false;
+    }
+    let Some((_, physical)) = headroom else {
+        return false;
+    };
+    if physical >= LOW_RAM_RETRIM_BYTES {
+        return false;
+    }
+    let stamp = now_ms.max(1);
+    loop {
+        let prev = last_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < PRESSURE_RETRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_ms
+            .compare_exchange_weak(prev, stamp, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Wakes the idle DXCache trimmer after startup when physical RAM drops
+/// under [`LOW_RAM_RETRIM_BYTES`], rate-limited to once per cooldown.
+/// Returns whether it asked for a pass that starts now.
+pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
+    if let Some(worker) = WORKER.get()
+        && last_mapped_mb() != 0
+        && try_request_pressure_retrim(
+            crate::pipeline::recovering_preloads(),
+            headroom,
+            crate::host::now_ms(),
+            &LAST_PRESSURE_RETRIM_MS,
+        )
+        && request_retrim(false)
+    {
+        worker.unpark();
+        return crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed);
+    }
+    false
+}
+
 fn take_retrim(look: Option<u32>) -> bool {
     look.is_none() && RETRIM.swap(false, Ordering::Relaxed)
 }
@@ -144,11 +199,14 @@ impl BurstTimer {
     }
 
     /// A scheduled look trimmed as well. A request it left pending waits as
-    /// long as after any other pass.
+    /// long as after any other pass. The one place a cooldown starts, so
+    /// [`on_low_ram`] knows of each, also after a pass that found nothing.
     fn cool_down(&mut self, now: Instant) {
         let allowed = now + Self::COOLDOWN;
         self.allowed = Some(allowed);
         self.due = self.due.map(|due| due.max(allowed));
+        let rested = crate::host::now_ms().saturating_add(Self::COOLDOWN.as_millis() as u64);
+        RESTED_MS.store(rested, Ordering::Relaxed);
     }
 
     /// After a scheduled look. One that RAM pressure pulled forward wants the
@@ -907,14 +965,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
     if proactive {
-        const LOW_RAM_RETRIM_EVERY: Duration = Duration::from_secs(60);
-        loop {
-            bursts.wait(Some(Instant::now() + LOW_RAM_RETRIM_EVERY), || _ = inspect(None, false));
-            if trim && crate::heaps::low_ram() {
-                RETRIM.store(true, Ordering::Relaxed);
-                _ = inspect(None, false);
-            }
-        }
+        bursts.wait(None, || _ = inspect(None, false));
     }
 }
 
@@ -1001,6 +1052,14 @@ fn skip_allocation(alloc_base: usize, from: usize) -> usize {
 }
 
 fn walk_allocation(alloc_base: usize, from: usize) -> usize {
+    walk_regions(alloc_base, from, query)
+}
+
+fn walk_regions(
+    alloc_base: usize,
+    from: usize,
+    mut query: impl FnMut(usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>,
+) -> usize {
     let mut lo = from;
     let mut step = 64usize << 10; // start at 64 KiB
     let mut hi: Option<usize> = None;
@@ -1018,6 +1077,15 @@ fn walk_allocation(alloc_base: usize, from: usize) -> usize {
     let Some(mut hi) = hi else {
         return lo;
     };
+    // A single region can end the allocation, as can the last
+    // successful probe. Check that boundary before bisecting back
+    // through neighbouring allocations. On failure keep searching.
+    if let Some(m) = query(lo) {
+        if m.AllocationBase as usize != alloc_base {
+            return lo;
+        }
+        lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+    }
     while lo < hi {
         let mid = lo + ((hi - lo) / 2);
         let aligned = mid & !(PAGE - 1);
@@ -1205,7 +1273,7 @@ fn take_out(view: &CacheView, piece: impl Fn()) -> u64 {
         // taken the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
         at += n;
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
     }
     skipped
 }
@@ -1741,6 +1809,61 @@ mod tests {
         pressure_now();
         assert!(!CRITICAL.load(Ordering::Relaxed));
         assert!(!reclaiming());
+    }
+
+    #[test]
+    fn fallback_stops_at_the_next_allocation_and_walks_fragmented_tails() {
+        use windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
+        let base = 16 * PAGE;
+        let from = base + PAGE;
+        for tail in [0, 1, 15, 16, 17, 128, 65_536] {
+            let end = from + tail * PAGE;
+            let mut calls = 0;
+            let found = walk_regions(base, from, |at| {
+                calls += 1;
+                Some(MEMORY_BASIC_INFORMATION {
+                    AllocationBase: (if at < end { base } else { end }) as *mut _,
+                    BaseAddress: at as *mut _,
+                    RegionSize: PAGE,
+                    ..Default::default()
+                })
+            });
+            assert_eq!(found, end);
+            if tail == 0 {
+                assert_eq!(calls, 2);
+            } else {
+                assert!(calls < 64);
+            }
+        }
+    }
+
+    #[test]
+    fn low_ram_retrim_requires_low_physical_ram_outside_preload_and_respects_cooldown() {
+        let gib = 1u64 << 30;
+        let last = AtomicU64::new(0);
+        assert!(!try_request_pressure_retrim(true, Some((8 * gib, gib)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        assert!(!try_request_pressure_retrim(false, None, 10_000, &last));
+        assert!(!try_request_pressure_retrim(false, Some((512 << 20, 4 * gib)), 10_000, &last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, LOW_RAM_RETRIM_BYTES)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, 3 * gib / 2)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 10_000);
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 69_999, &last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 70_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 70_000);
+
+        let zero_last = AtomicU64::new(0);
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert_eq!(zero_last.load(Ordering::Relaxed), 1);
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
+
+        let before = crate::host::now_ms();
+        BurstTimer::default().completed(Instant::now());
+        assert!(RESTED_MS.load(Ordering::Relaxed) >= before + BurstTimer::COOLDOWN.as_millis() as u64);
     }
 
     #[test]

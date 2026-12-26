@@ -281,7 +281,7 @@ pub(crate) fn host_lists_of(this: This) -> smallvec::SmallVec<[Borrowed; 2]> {
 /// The last owner of a thin recording is returning its closed back to the
 /// pool. Whether the shell now holds nothing: no host, and a cleared state.
 pub(super) fn release_back(this: This) -> bool {
-    let (earlier, uploads, gate, host, pristine);
+    let (earlier, uploads, gate, host, buffers, pristine);
     {
         let mut list = locked_recording(this);
         earlier = std::mem::take(&mut list.earlier);
@@ -290,10 +290,10 @@ pub(super) fn release_back(this: This) -> bool {
         // A detached host belongs solely to the flight. Otherwise this is
         // an abandoned or synchronously completed recording. Its cut parts
         // were settled and closed at each cut, the tail at title close.
-        if !list.taken {
+        buffers = (!list.taken).then(|| {
             list.tables_done();
-            list.state.release_back_buffers();
-        }
+            list.state.take_back_buffers()
+        });
         host = list.host.take();
         pristine = list.pristine;
         if !list.taken && list.closed && list.state.heap_pass_owed == 0 {
@@ -304,7 +304,7 @@ pub(super) fn release_back(this: This) -> bool {
     }
     // Only the final borrower may join a parked close and release allocators.
     // Do that off-lock, even when the shell will fit in BACKS.
-    drop((gate, uploads, earlier, host));
+    drop((buffers, gate, uploads, earlier, host));
     pristine
 }
 
@@ -508,6 +508,10 @@ fn spare_list(compute: bool) -> Option<Box<crate::host::HostList>> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // detach and detach_parts append each new index in order, even when
+    // earlier lists run again. Walk that order once. For partial or
+    // reordered submissions an earlier match can be behind the cursor.
+    let mut remaining = ran.iter();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -516,7 +520,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             keep_spare_state(state);
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !remaining.any(|&index| index == i) && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -848,17 +852,21 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// it has no wait and its host lists are in the entry being filled;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    detach_parts_with(lists, take_recording)
+}
+
+fn detach_parts_with(lists: &[This], mut take: impl FnMut(This) -> Option<TakenRecording>) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen = crate::host::FastMap::<This, Option<(usize, Vec<usize>)>>::default();
+    let mut seen = crate::host::FastMap::<This, Option<(usize, std::ops::Range<usize>)>>::default();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some(at) = seen.get(&this) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -871,44 +879,27 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some((host, earlier, gate, uploads, state)) = take_recording(this) else {
+        let Some((host, earlier, gate, uploads, state)) = take(this) else {
             continue;
         };
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
+        // Until a wait starts a new entry, all hosts for this recording
+        // occupy one contiguous range in the current entry.
+        let entry = parts.len() - 1;
+        let start = parts[entry].1.len();
+        let mut append = |waits: Vec<ValueWait>, detached| {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
             }
-            let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
-            let place = taken.len();
-            order.push(place);
+            let (_, taken, order) = parts.last_mut().unwrap();
+            order.push(taken.len());
             taken.push(detached);
-            places.push(place);
+        };
+        for part in earlier {
+            append(part.waits, Detached { host: part.host, _uploads: Vec::new(), _state: None });
         }
-        seen.insert(this, single.then(|| (parts.len() - 1, places)));
+        append(gate, Detached { host, _uploads: uploads, _state: Some(state) });
+        let repeat = (entry + 1 == parts.len()).then(|| (entry, start..parts[entry].1.len()));
+        seen.insert(this, repeat);
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -3571,7 +3562,7 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 pub use thin::{
-    background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,
+    background_phase_requested, dstorage_backlog, enable_background_phase, enter_recording_task, set_stream_topology,
     update_dstorage_pressure,
 };
 pub(crate) use thin::{DetileQueued, WorkerSlot, inline_compile, pack_owner, unpack_owner};
@@ -3971,6 +3962,20 @@ mod lease_tests {
             assert!(!host.has_gpu_work());
         }
         assert_eq!(close(this), S_OK);
+    }
+
+    #[test]
+    fn recycle_marks_only_the_lists_that_ran_even_with_repeats_and_gaps() {
+        for order in [&[][..], &[0, 1, 0, 2], &[2, 0, 2], &[2, 1, 0], &[1, 1]] {
+            let leases = [stub(), stub(), stub()];
+            let flight = leases.iter().cloned().map(detached).collect::<Vec<_>>();
+            mark_sent(&flight, order);
+            recycle(flight, order);
+            for (i, lease) in leases.iter().enumerate() {
+                assert_eq!(lease.ran.load(Relaxed), order.contains(&i));
+                assert_eq!(Arc::strong_count(lease), 1);
+            }
+        }
     }
 
     #[test]

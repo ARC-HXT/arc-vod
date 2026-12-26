@@ -475,10 +475,11 @@ unsafe impl Sync for Memory {}
 const MEMORY_ALIGN: usize = 64;
 /// The smallest size class of the pool: 4 KiB.
 const POOL_MIN_SHIFT: u32 = 12;
-/// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
-const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
+/// Only round up to classes the pool can keep. Larger reads go straight
+/// to an allocation of the requested size, even with pooling enabled.
+const POOL_CLASSES: usize = (POOL_BYTES.ilog2() - POOL_MIN_SHIFT + 1) as usize;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -490,18 +491,33 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
-    free: [Vec<usize>; POOL_CLASSES],
+    // Reuse from the back. Retire the idle prefix from the front
+    // without shifting every remaining address under the pool lock.
+    free: [VecDeque<usize>; POOL_CLASSES],
+    /// Prefix that has stayed free throughout the current sampling window.
+    untouched: [usize; POOL_CLASSES],
+    /// Prefix that also survived the previous window, before any takes.
+    idle: [usize; POOL_CLASSES],
+    ticks_left: u8,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool {
+            free: [const { VecDeque::new() }; POOL_CLASSES],
+            untouched: [0; POOL_CLASSES],
+            idle: [0; POOL_CLASSES],
+            ticks_left: 0,
+            bytes: 0,
+        }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let free = self.free.get_mut(class)?;
+        let at = free.pop_back()?;
+        self.untouched[class] = self.untouched[class].min(free.len());
         self.bytes -= cap;
         Some(at)
     }
@@ -513,13 +529,77 @@ impl Pool {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
-        free.push(at);
+        free.push_back(at);
         self.bytes += cap;
         true
+    }
+
+    fn retire_idle(&mut self, retired: &mut [usize]) -> Option<(usize, usize)> {
+        if self.ticks_left == 0 {
+            self.idle = self.untouched;
+            self.untouched = self.free.each_ref().map(VecDeque::len);
+            self.ticks_left = 3;
+        }
+        self.ticks_left -= 1;
+        for i in (0..POOL_CLASSES).rev() {
+            let available = self.idle[i].min(self.untouched[i]);
+            if available == 0 {
+                continue;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + i);
+            let limit = ((16 << 20) / cap).max(1);
+            let count = available.min(retired.len()).min(limit);
+            for (slot, at) in retired.iter_mut().zip(self.free[i].drain(..count)) {
+                *slot = at;
+            }
+            self.idle[i] -= count;
+            self.untouched[i] -= count;
+            self.bytes -= count * cap;
+            return Some((count, cap));
+        }
+        None
     }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// Under host RAM pressure, retire idle read blocks from the largest
+/// eligible class. Bound work to 64 frees and 16 MiB per tick.
+pub(crate) fn trim_read_pool() {
+    trim_read_pool_in(&POOL, |at, cap| {
+        crate::ram::gave(crate::ram::Source::ReadBuffers, cap as u64);
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: for_read allocated this class with exactly this layout.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    });
+}
+
+/// Bytes kept for later reads, None while the pool is busy (for the log).
+pub(crate) fn read_pool_bytes() -> Option<u64> {
+    match POOL.try_lock() {
+        Ok(pool) => Some(pool.bytes as u64),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().bytes as u64),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn trim_read_pool_in(pool: &Mutex<Pool>, mut release: impl FnMut(usize, usize)) {
+    let mut retired = [0; 64];
+    let (count, cap) = {
+        let mut pool = match pool.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let Some(batch) = pool.retire_idle(&mut retired) else {
+            return;
+        };
+        batch
+    };
+    for &at in &retired[..count] {
+        release(at, cap);
+    }
+}
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -1384,18 +1464,37 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
         *last.get_mut() = to;
         return (to - from, false);
     }
-    let joined: Vec<(usize, usize)> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
-        landed.remove(&s);
-        twice |= s < to && e > from;
-        before += e - s;
-        start = start.min(s);
-        end = end.max(e);
+    // Walk touching runs from the right without collecting them.
+    // A request reaching the last run can take that suffix directly.
+    let suffix = landed.last_key_value().is_some_and(|(&start, _)| start <= to);
+    let (mut end, mut before, mut twice) = (to, 0, false);
+    loop {
+        let next = if suffix {
+            landed.last_key_value()
+        } else {
+            landed.range(..=to).next_back()
+        };
+        let Some((&start, &old_end)) = next else { break };
+        if old_end < from {
+            break;
+        }
+        twice |= start < to && old_end > from;
+        before += old_end - start;
+        end = end.max(old_end);
+        // Earlier runs have a gap before this one, so this is the
+        // leftmost join and its key stays in place.
+        if start <= from {
+            landed.insert(start, end);
+            return (end - start - before, twice);
+        }
+        if suffix {
+            landed.pop_last();
+        } else {
+            landed.remove(&start);
+        }
     }
-    landed.insert(start, end);
-    (end - start - before, twice)
+    landed.insert(from, end);
+    (end - from - before, twice)
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
@@ -1752,8 +1851,26 @@ struct WorkQueue<T> {
 }
 
 struct QueueState<T> {
-    jobs: VecDeque<(T, crate::list::DetileQueued)>,
+    jobs: VecDeque<(T, QueuePressure)>,
     closed: bool,
+}
+
+enum QueuePressure {
+    Local { _marker: crate::list::DetileQueued },
+    Loaded(Arc<LoadedJob>),
+}
+
+impl Drop for QueuePressure {
+    fn drop(&mut self) {
+        // A worker pop or queue destruction may beat the first claim.
+        // Leave the snapshot available to its owner in either case.
+        if let Self::Loaded(job) = self
+            && !job.landing.claimed.load(Relaxed)
+            && let Some((_, marker)) = job.cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            marker.take();
+        }
+    }
 }
 
 impl<T> WorkQueue<T> {
@@ -1768,14 +1885,27 @@ impl<T> WorkQueue<T> {
     // Producers may hold the handle lock. Never wait for capacity: return
     // the job so mandatory work can run inline after that lock is released.
     fn try_push(&self, job: T) -> Result<(), (Given, T)> {
+        self.try_push_reclaiming(job, |_| false, |_| QueuePressure::Local { _marker: crate::list::DetileQueued::new() })
+    }
+
+    fn try_push_reclaiming(
+        &self,
+        job: T,
+        stale: impl Fn(&T) -> bool,
+        mark: impl FnOnce(&T) -> QueuePressure,
+    ) -> Result<(), (Given, T)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err((Given::Stopped, job));
         }
         if state.jobs.len() >= self.capacity {
-            return Err((Given::Full, job));
+            state.jobs.retain(|(queued, _)| !stale(queued));
+            if state.jobs.len() >= self.capacity {
+                return Err((Given::Full, job));
+            }
         }
-        state.jobs.push_back((job, crate::list::DetileQueued::new()));
+        let marker = mark(&job);
+        state.jobs.push_back((job, marker));
         drop(state);
         self.ready.notify_one();
         Ok(())
@@ -2872,25 +3002,33 @@ impl Store {
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
-    /// (LarpCity PR #5691: heap compaction.)
-    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
-        let picked: Vec<u64> = self
-            .kept
-            .iter()
-            .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
-            .map(|(&since, _)| since)
-            .collect();
-        let mut dropped = 0;
-        for since in picked {
-            if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
-                dropped += 1;
+    /// Detach matching kept textures in eviction order. The caller holds
+    /// their references until it has released the handles lock.
+    fn take_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> Vec<Arc<Hosted>> {
+        let mut removed = Vec::new();
+        let mut dropped_bytes = Vec::new();
+        self.kept.retain(|_, name| {
+            let std::collections::hash_map::Entry::Occupied(entry) = self.by_name.entry(*name) else {
+                return true;
+            };
+            if !which(entry.get()) {
+                return true;
             }
+            let s = entry.remove();
+            dropped_bytes.push(s.bytes);
+            removed.push(s.hosted);
+            false
+        });
+        let started = crate::host::started();
+        for bytes in dropped_bytes {
+            self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+            self.note_drop(started, frame, bytes);
+            add(DROPPED, 1);
+            add(DROPPED_BYTES, bytes);
+            crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+            crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
         }
-        dropped
+        removed
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
@@ -3118,7 +3256,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_last_refusal() -> u32;
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Pressure {
     level: u32,
     over_target: bool,
@@ -3334,6 +3472,7 @@ struct Landing {
     done: Mutex<bool>,
     woke: Condvar,
     needed: AtomicBool,
+    claimed: AtomicBool,
     #[cfg(test)]
     waited: AtomicBool,
 }
@@ -3565,7 +3704,9 @@ struct LoadedDetile {
 
 struct LoadedJob {
     handle: u64,
-    cell: Mutex<Option<LoadedDetile>>,
+    // A loaded snapshot can leave the queue through the drain or release.
+    // Its pressure marker follows the snapshot until the first claim.
+    cell: Mutex<Option<(LoadedDetile, Option<crate::list::DetileQueued>)>>,
     landing: Arc<Landing>,
 }
 
@@ -3582,14 +3723,19 @@ impl LoadedJob {
     // owns the Arc (even while claimed), so its address cannot be reused.
     fn register(handle: u64, detile: LoadedDetile) -> Arc<Self> {
         let hosted = detile.hosted.clone();
-        let job = Arc::new(Self { handle, landing: detile.landing.clone(), cell: Mutex::new(Some(detile)) });
+        let job = Arc::new(Self { handle, landing: detile.landing.clone(), cell: Mutex::new(Some((detile, None))) });
         PENDING_LOADED.lock().unwrap_or_else(|e| e.into_inner()).insert(Arc::as_ptr(&hosted) as usize, job.clone());
         hosted.set_unlanded(true);
         job
     }
 
     fn claim(&self) -> Option<LoadedDetile> {
-        self.cell.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let (detile, marker) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        drop(marker);
+        // The cell decides ownership. The queue only needs to know
+        // that it can never hand this snapshot to another worker.
+        self.landing.claimed.store(true, Relaxed);
+        Some(detile)
     }
 
     fn run(&self) {
@@ -3640,13 +3786,43 @@ pub(crate) fn land_needed() {
         NEEDED_ANY.store(false, Release);
         std::mem::take(&mut *jobs)
     };
-    for job in jobs {
-        // Leave unclaimed jobs on the worker queue once the budget is spent.
+    land_jobs(jobs, deadline);
+}
+
+fn land_jobs(mut jobs: Vec<Arc<LoadedJob>>, deadline: Instant) {
+    // A worker can already own the first snapshot. Use its remaining time
+    // to land independent textures before waiting on any of the workers.
+    jobs.retain(|job| {
         if Instant::now() < deadline && let Some(detile) = job.claim() {
             run_loaded_detile(job.handle, detile);
-        } else if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+            false
+        } else {
+            true
+        }
+    });
+    for job in jobs {
+        if !job.landing.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
             LAND_TIMEOUTS.fetch_add(1, Relaxed);
         }
+    }
+}
+
+impl WorkQueue<Arc<LoadedJob>> {
+    fn try_push_loaded(&self, job: Arc<LoadedJob>) -> Result<(), (Given, Arc<LoadedJob>)> {
+        // The drain or handle release can take a detile before its
+        // queue entry reaches a worker. Only sweep a full queue.
+        self.try_push_reclaiming(
+            job,
+            |queued| queued.landing.claimed.load(Relaxed),
+            |job| {
+                // Install only on acceptance. A drain may have claimed the
+                // snapshot before the producer even reached the queue.
+                if let Some((_, marker)) = job.cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    *marker = Some(crate::list::DetileQueued::new());
+                }
+                QueuePressure::Loaded(job.clone())
+            },
+        )
     }
 }
 
@@ -3658,7 +3834,7 @@ fn send_loaded_detile(job: Arc<LoadedJob>) -> Result<(), Arc<LoadedJob>> {
         Workers::start("larp-detile", EARLY_MOST as usize, |job: Arc<LoadedJob>| job.run())
     });
     match workers {
-        Some(workers) => workers.queue.try_push(job).map_err(|(_, job)| job),
+        Some(workers) => workers.queue.try_push_loaded(job).map_err(|(_, job)| job),
         None => Err(job),
     }
 }
@@ -4986,15 +5162,29 @@ mod loaded_tests {
         // on the test thread, which may itself have been descheduled.
         assert!(first.landing.waited.load(Relaxed));
         assert!(!second.landing.waited.load(Relaxed));
-        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 3);
-        assert!(queued.cell.lock().unwrap().is_some());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 2);
+        // The third job can land while both earlier jobs are claimed.
+        assert_uploaded(queued.handle, &c);
+        queued.run();
         assert!(take().is_empty());
         run_loaded_detile(first.handle, first_detile);
         assert_uploaded(first.handle, &a);
         run_loaded_detile(second.handle, second_detile);
         assert_uploaded(second.handle, &b);
+    }
+
+    #[test]
+    fn expired_drain_leaves_unclaimed_work_for_the_worker() {
+        let _guard = SERIAL.lock().unwrap();
+        let (queued, hosted) = pending(upload);
+        let before = LAND_TIMEOUTS.load(Relaxed);
+        land_jobs(vec![queued.clone()], Instant::now());
+        assert_eq!(LAND_TIMEOUTS.load(Relaxed), before + 1);
+        assert!(!queued.landing.waited.load(Relaxed));
+        assert!(queued.cell.lock().unwrap().is_some());
+        assert!(take().is_empty());
         queued.run();
-        assert_uploaded(queued.handle, &c);
+        assert_uploaded(queued.handle, &hosted);
     }
 
     #[test]
@@ -5472,8 +5662,10 @@ mod read_pool_tests {
         assert_eq!(class_of(4096), Some((0, 4096)));
         assert_eq!(class_of(4097), Some((1, 8192)));
         assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
-        assert_eq!(class_of(1 << (12 + POOL_CLASSES - 1)), Some((POOL_CLASSES - 1, 1 << (12 + POOL_CLASSES - 1))));
-        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+        assert_eq!(class_of(POOL_BYTES), Some((POOL_CLASSES - 1, POOL_BYTES)));
+        for len in [POOL_BYTES + 1, POOL_BYTES + 4096, 2 * POOL_BYTES, usize::MAX] {
+            assert_eq!(class_of(len), None);
+        }
     }
 
     #[test]

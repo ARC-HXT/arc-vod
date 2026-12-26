@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod fedscatter;
 mod hitch_detail;
 mod sweepfree;
 mod vblanks;
@@ -3917,6 +3918,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
         if heap_scatter_on() {
             let _ = HEAP_SCATTER.get_or_init(|| HeapScatter::init(host));
         }
+        fedscatter::prewarm(host);
     });
     Ok(())
 }
@@ -3958,6 +3960,7 @@ fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
         let host = create(usage, select_device)?;
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
+            crate::ram::start();
         }
         Ok(host)
     })
@@ -6694,6 +6697,8 @@ struct FedSnapshots {
     zeros: Option<&'static ID3D12Resource>,
     // One reference per destination, acquired only at submission.
     destinations: Vec<ID3D12Resource>,
+    // The copies as a dispatch reads them, made only at submission.
+    table: Option<fedscatter::Table>,
 }
 
 #[derive(Clone, Copy)]
@@ -6706,28 +6711,106 @@ struct FedSnapshot {
     pad_len: u32,
 }
 
+/// `LARP_SNAPSHOT_WIPE=0` pads each fed snapshot on its own, as before.
+fn snapshot_wipe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SNAPSHOT_WIPE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Fewer padded snapshots than this in a batch keep their own zero copies:
+/// a wipe costs at least one copy and a barrier.
+const SNAPSHOT_WIPE_LEAST: usize = 4;
+
+/// The byte range of each slab that `copies` fill, tails included. Slots are
+/// handed out in order, so it holds this batch's slots and nothing older.
+fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64); 4]> {
+    let mut spans = smallvec::SmallVec::<[(u32, u64, u64); 4]>::new();
+    for copy in copies {
+        let from = u64::from(copy.dst_offset);
+        let to = from + u64::from(copy.copy_len) + u64::from(copy.pad_len);
+        match spans.iter_mut().rev().find(|s| s.0 == copy.slab_idx) {
+            Some(span) => {
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            }
+            None => spans.push((copy.slab_idx, from, to)),
+        }
+    }
+    spans
+}
+
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList7) {
-        crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
-            for copy in &self.copies {
-                let dst = &self.destinations[copy.slab_idx as usize];
-                let at = u64::from(copy.dst_offset);
-                let len = u64::from(copy.copy_len);
-                // SAFETY: prelude_card_snapshot checked both ranges and the
-                // static zero source. Slots are disjoint. The list retains
-                // both slabs and source shadows until the flight lands.
-                unsafe {
-                    if len != 0 {
-                        let src = &self.sources[copy.src_idx as usize].buffer;
-                        list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
-                    }
-                    if copy.pad_len != 0 {
-                        let zeros = self.zeros.expect("validated zero source");
-                        list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
-                    }
+        use crate::barriers::Capture;
+        let sources = self.sources.iter().map(|s| &s.buffer);
+        if let Some(table) = &self.table {
+            crate::barriers::fed_snapshots(list, Capture::Dispatch, sources, &self.destinations, || {
+                table.record(list, self);
+            });
+            return;
+        }
+        crate::barriers::fed_snapshots(list, Capture::Copy, sources, &self.destinations, || {
+            let zeros = || self.zeros.expect("validated zero source");
+            capture_steps(&self.copies, snapshot_wipe_on() && wipes(&self.copies), |step| match step {
+                // SAFETY: the bytes lie in slots of this batch, and the
+                // static zero source holds `ZEROS_COPY_LEN` bytes, the most
+                // a step or a checked tail has. The list retains the slabs.
+                SnapshotStep::Zero { slab, at, len } => unsafe {
+                    list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros(), 0, len);
+                },
+                SnapshotStep::Order(spans) => {
+                    crate::barriers::copies_again(list, spans.iter().map(|s| &self.destinations[s.0 as usize]));
                 }
-            }
+                // SAFETY: prelude_card_snapshot checked both ranges. Slots
+                // are disjoint. The list retains both slabs and source
+                // shadows until the flight lands.
+                SnapshotStep::Payload(copy) => unsafe {
+                    let src = &self.sources[copy.src_idx as usize].buffer;
+                    let dst = &self.destinations[copy.slab_idx as usize];
+                    list.CopyBufferRegion(dst, u64::from(copy.dst_offset), src, copy.src_offset, u64::from(copy.copy_len));
+                },
+            });
         });
+    }
+}
+
+/// Whether zeroing the slabs' spans once pays for `copies`. Nearly every
+/// snapshot has a zero tail, thousands a frame: it saves one more copy a tail.
+fn wipes(copies: &[FedSnapshot]) -> bool {
+    copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some()
+}
+
+/// A command of a batch filled by copies.
+enum SnapshotStep<'a> {
+    Zero { slab: u32, at: u64, len: u64 },
+    /// What follows writes over the zeros of these spans.
+    Order(&'a [(u32, u64, u64)]),
+    Payload(&'a FedSnapshot),
+}
+
+/// The commands that fill the slots of `copies`, in order. The bytes the slots
+/// end up with are the same with `wipe` and without.
+fn capture_steps(copies: &[FedSnapshot], wipe: bool, mut record: impl FnMut(SnapshotStep)) {
+    if wipe {
+        let spans = snapshot_spans(copies);
+        for &(slab, from, to) in &spans {
+            let mut at = from;
+            while at < to {
+                let len = (to - at).min(ZEROS_COPY_LEN);
+                record(SnapshotStep::Zero { slab, at, len });
+                at += len;
+            }
+        }
+        record(SnapshotStep::Order(&spans));
+    }
+    for copy in copies {
+        if copy.copy_len != 0 {
+            record(SnapshotStep::Payload(copy));
+        }
+        if copy.pad_len != 0 && !wipe {
+            let at = u64::from(copy.dst_offset) + u64::from(copy.copy_len);
+            record(SnapshotStep::Zero { slab: copy.slab_idx, at, len: u64::from(copy.pad_len) });
+        }
     }
 }
 
@@ -6776,6 +6859,8 @@ impl Recording {
     }
 }
 
+const ZEROS_COPY_LEN: u64 = 0x1_0000;
+
 /// A shared 64 KiB zero-filled upload buffer used by `HostList::card_srv_padded`
 /// to zero-pad truncated promoted constant-offset root SRVs without touching
 /// `shadow.rs`.
@@ -6783,7 +6868,7 @@ fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
     static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     ZEROS
         .get_or_init(|| {
-            const LEN: u64 = 0x1_0000;
+            const LEN: u64 = ZEROS_COPY_LEN;
             let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
             name(&buffer, || "promoted root SRV zero-pad source".into());
             // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
@@ -12268,6 +12353,14 @@ fn late_threads() {
     });
 }
 
+/// Releases the submission lock before a flow-control wait on the flight line
+/// ([`relay_wait`]): once a flight has joined [`Line`] in submission order,
+/// holding the lock across the wait would block [`settle_now`] callers and
+/// the landing helper behind the line.
+fn release_submission_lock<T>(submitted: T) {
+    drop(submitted);
+}
+
 /// With [`late`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
@@ -16665,11 +16758,13 @@ impl Host {
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
         let _releases = ReleaseScope::enter();
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
-    /// Split title submissions keep the submission lock across the groups
-    /// so other queues cannot insert work between their sends.
+    /// Split title submissions keep the submission lock across groups when
+    /// `keep_lock` is true and the flight line is not full, so other queues
+    /// cannot insert work between their sends. Before blocking on `LineWait`
+    /// (`most`), or when `keep_lock` is false, the lock is released first.
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -16677,6 +16772,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         submitted: Option<SubmissionGuard<'a>>,
+        keep_lock: bool,
     ) -> Option<SubmissionGuard<'a>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -16737,6 +16833,15 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight is already joined to the line in submission order; release
+        // the submission lock before any back-pressure wait or when no follow-up
+        // split group needs continuity.
+        let kept = if most || !keep_lock {
+            release_submission_lock(submitted);
+            None
+        } else {
+            Some(submitted)
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -16749,7 +16854,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        kept
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -19183,6 +19288,7 @@ impl HostList {
         for source in &batch.sources {
             self.hold_copy(source);
         }
+        batch.table = fedscatter::table(self, &batch.copies);
         for (shadow, address, len, _) in slots.into_keys() {
             if len != 0 {
                 let from = address as usize;

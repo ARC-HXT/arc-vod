@@ -108,18 +108,55 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// The title's 32-bit graphics heap (`XMemVirtualAlloc` of this size).
+const TITLE_LOW_HEAP: usize = 185 * MIB;
+
+/// What the cushion tries to take, in MiB, the biggest first.
+const CUSHION_MB: [usize; 4] = [512, 384, 256, 192];
+const _: () = assert!(CUSHION_MB[CUSHION_MB.len() - 1] * MIB >= TITLE_LOW_HEAP + 2 * MIB);
+
 /// Keep a contiguous range available for the title's 185 MiB graphics heap
-/// during device creation. Driver cache mappings can otherwise fragment the
-/// low 4 GiB even on a machine with ample RAM (DriifterSelf, LarpCity #736).
+/// during device creation. Mods, the title's image and driver cache mappings
+/// can otherwise fragment the low 4 GiB even on a machine with ample RAM
+/// (DriifterSelf, LarpCity #736).
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 
+/// How [`reserve_low4g_cushion`] went. Logged apart from it: its first call
+/// comes before there is a log.
+#[must_use]
+pub struct CushionResult(Cushion);
+
+enum Cushion {
+    Held,
+    Reserved(usize),
+    Failed,
+}
+
+impl CushionResult {
+    /// `when`: "at the start" or "before device creation".
+    pub fn log(&self, when: &str) {
+        match self.0 {
+            Cushion::Held => {}
+            Cushion::Reserved(mb) => {
+                tracing::info!(
+                    mb,
+                    "xmem: reserved low address space for 32-bit title allocations {when}"
+                );
+            }
+            Cushion::Failed => {
+                tracing::warn!("xmem: could not reserve low address space {when}");
+            }
+        }
+    }
+}
+
 /// A private reservation only. It has no commit charge or GPU bookkeeping.
-pub fn reserve_low4g_cushion() {
+pub fn reserve_low4g_cushion() -> CushionResult {
     let mut held = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
     if held.is_some() {
-        return;
+        return CushionResult(Cushion::Held);
     }
-    for mb in [512, 384, 256] {
+    for mb in CUSHION_MB {
         if let Ok(at) = host_alloc(
             std::ptr::null_mut(),
             mb * MIB,
@@ -129,14 +166,10 @@ pub fn reserve_low4g_cushion() {
             0,
         ) {
             *held = Some(at as usize);
-            tracing::info!(
-                mb,
-                "xmem: reserved low address space for 32-bit title allocations"
-            );
-            return;
+            return CushionResult(Cushion::Reserved(mb));
         }
     }
-    tracing::warn!("xmem: could not reserve low address space before device creation");
+    CushionResult(Cushion::Failed)
 }
 
 fn host_alloc(
@@ -800,23 +833,19 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
-        let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let index = p.section.take(wanted);
-                p.place = Some(index);
-                index
-            }
-        };
-        Some(Slice { section: p.section.clone(), index })
+    fn place(&mut self, page: usize, wanted: Option<usize>) {
+        if let Some(p) = self.pages.get_mut(&page)
+            && p.place.is_none()
+        {
+            p.place = Some(p.section.take(wanted));
+        }
     }
 
-    /// Where `page` lives, if it has a place yet.
-    fn placed(&self, page: usize) -> Option<Slice> {
+    /// Borrow while probing. Only a run handed to the mapper needs
+    /// another reference to its section.
+    fn placed(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -1004,14 +1033,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        physical.place(*page, wanted.map(|w| w + k));
     }
     let mut i = 0;
     while i < n {
-        let Some(first) = physical.placed(pages[i]) else {
+        let Some((section, index)) = physical.placed(pages[i]) else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
@@ -1020,19 +1049,18 @@ pub extern "system" fn XMemMapPhysicalPages(
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+                physical.placed(*page).is_some_and(|(other, at)| Arc::ptr_eq(other, section) && at == index + k)
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        if let Some((next, _)) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
+            let why = if Arc::ptr_eq(next, section) {
                 larp_gpu::ViewShort::Place
             } else {
                 larp_gpu::ViewShort::Section
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
+        let first = Slice { section: section.clone(), index };
         if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
             drop(changing);
             drop(physical);
@@ -1107,19 +1135,23 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
+    let mut view = None;
     pages.iter().enumerate().all(|(k, page)| {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+        let Some((section, index)) = physical.placed(*page) else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
+        // Addresses increase and views never overlap. Keep the covering
+        // view for the rest of its pages while the table is held.
+        if view.is_none_or(|(end, _, _)| at >= end) {
+            let Some((&start, (size, slice))) = physical.views.range(..=at).next_back() else {
+                return false;
+            };
+            view = Some((start + size, start, slice));
+        }
+        view.is_some_and(|(end, start, slice)| {
+            at < end && Arc::ptr_eq(&slice.section, section) && slice.index + (at - start) / PAGE == index
+        })
     })
 }
 

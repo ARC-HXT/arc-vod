@@ -771,6 +771,30 @@ impl Pending {
         }
     }
 
+    /// Removes `free` from the pending set without allocating a temporary hash set under lock.
+    fn release(&mut self, free: &[(usize, usize)]) {
+        if free.is_empty() {
+            return;
+        }
+        if free.len() <= 4 {
+            self.retain(|r| !free.contains(r));
+            return;
+        }
+        for r in free {
+            self.set.remove(r);
+            self.closed.remove(r);
+        }
+        if self.set.is_empty() {
+            self.list.clear();
+        } else if self.list.starts_with(free) {
+            self.list.drain(..free.len());
+        } else if self.list.ends_with(free) {
+            self.list.truncate(self.list.len() - free.len());
+        } else if self.list.len() != self.set.len() {
+            self.list.retain(|r| self.set.contains(r));
+        }
+    }
+
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
         let (set, closed) = (&mut self.set, &mut self.closed);
         self.list.retain(|r| {
@@ -3493,14 +3517,7 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        if !free.is_empty() {
-            if free.len() <= 4 {
-                pending.retain(|r| !free.contains(r));
-            } else {
-                let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
-                pending.retain(|r| !free.contains(r));
-            }
-        }
+        pending.release(&free);
         if !pending.is_empty() {
             return;
         }

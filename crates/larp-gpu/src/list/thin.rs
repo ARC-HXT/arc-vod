@@ -1111,6 +1111,8 @@ struct StreamPressure {
     detiles: AtomicUsize,
     // Low two bits are Pressure. Upper bits hold the step-down deadline.
     state: AtomicU64,
+    // A read count has been published at least once.
+    published: AtomicBool,
 }
 
 #[cfg(not(test))]
@@ -1119,6 +1121,7 @@ fn stream() -> &'static StreamPressure {
         reads: AtomicU64::new(0),
         detiles: AtomicUsize::new(0),
         state: AtomicU64::new(0),
+        published: AtomicBool::new(false),
     };
     &STREAM
 }
@@ -1345,9 +1348,26 @@ pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instan
     if stream_enabled() {
         let bus = stream();
         bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
+        // Starts the clock too, which [`dstorage_backlog`] relies on.
+        if !bus.published.load(Relaxed) {
+            stream_ms(std::time::Instant::now());
+            bus.published.store(true, Release);
+        }
         bus.pressure();
     }
     legacy_stream_shed()
+}
+
+/// Submitted storage reads no worker has taken yet (16 means 16 or more) and
+/// how many milliseconds the oldest has waited, as last published above.
+/// `None` when nothing was published. For the crash report: only atomics, no
+/// lock, no allocation, and no policy is read.
+pub fn dstorage_backlog() -> Option<(u64, u64)> {
+    let bus = stream();
+    bus.published.load(Acquire).then(|| {
+        let (waiting, age, ..) = bus.backlog(stream_ms(std::time::Instant::now()));
+        (waiting, age)
+    })
 }
 
 /// A zero-sized queue entry marker. Dequeue and queue destruction both

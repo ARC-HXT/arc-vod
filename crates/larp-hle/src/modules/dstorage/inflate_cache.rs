@@ -12,6 +12,9 @@ const _: () = assert!(SHARDS == u16::BITS as usize);
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
+/// Corrupted archive retries allocate temporary scratch and free it at once,
+/// so they may cover larger uncached `.rpf` records (#5035: 5.7 MiB levels.rpf).
+const MAX_RETRY_BYTES: usize = 16 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -570,7 +573,7 @@ fn read_aligned(reader: &std::fs::File, out: &mut [u8], offset: u64) -> Option<(
     use std::os::windows::fs::FileExt;
 
     const ALIGN: usize = 4096;
-    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
+    if out.is_empty() || out.len() > MAX_RETRY_BYTES {
         return None;
     }
     let skip = (offset % ALIGN as u64) as usize;
@@ -649,7 +652,7 @@ impl RetryError {
 
 fn finish_record(source: &mut Vec<u8>, out: &mut [u8], tail: &[u8]) -> Result<usize, RetryError> {
     let tail = &tail[..tail.len().min(4)];
-    if source.len() > MAX_RECORD_BYTES - tail.len() {
+    if source.len() > MAX_RETRY_BYTES - tail.len() {
         return Err(RetryError::Other("record size outside archive retry limits"));
     }
     // A normal Vec growth here can double the buffer for just four bytes.
@@ -676,10 +679,12 @@ fn retry_archive(
 ) -> Result<usize, &'static str> {
     // Uncached requests can have much larger destinations. Bound both
     // scratch buffers before rereading, even for a tiny compressed record.
-    if source.is_empty() || source.len() > MAX_RECORD_BYTES || output.len() > MAX_RECORD_BYTES {
+    if source.is_empty() || source.len() > MAX_RETRY_BYTES || output.len() > MAX_RETRY_BYTES {
         return Err("record size outside archive retry limits");
     }
-    let mut fresh = vec![0; source.len()];
+    let mut fresh = Vec::new();
+    fresh.try_reserve_exact(source.len()).map_err(|_| "no memory for retry")?;
+    fresh.resize(source.len(), 0);
     // An I/O error can itself be ERROR_INVALID_DATA. Never interpret it as
     // a decoder failure or try adding a trailer to a partially read buffer.
     let mut read_part = |buf: &mut [u8], at, part| {
@@ -885,7 +890,7 @@ pub(super) mod tests {
             assert_eq!(buf, [0xa5; 16]);
         }
         assert_eq!(read_aligned(&file, &mut [], 0), None);
-        assert_eq!(read_aligned(&file, &mut vec![0; MAX_RECORD_BYTES + 1], 4095), None);
+        assert_eq!(read_aligned(&file, &mut vec![0; MAX_RETRY_BYTES + 1], 4095), None);
         // A short direct read falls back to the original reader's byte count.
         let mut buf = [0xa5; 2];
         assert_eq!(read_retry(&file, &mut buf, eof - 1), Err((1, super::super::END_OF_FILE)));
@@ -1496,7 +1501,7 @@ pub(super) mod tests {
 
     #[test]
     fn oversized_retry_is_skipped_before_rereading_or_writing() {
-        let mut oversized = vec![0xa5; MAX_RECORD_BYTES + 1];
+        let mut oversized = vec![0xa5; MAX_RETRY_BYTES + 1];
         let mut small = [0x33; 16];
         assert_eq!(
             retry_archive(&small, &mut oversized, None, 0, None, |_, _| panic!("unexpected reread")),
@@ -1509,12 +1514,12 @@ pub(super) mod tests {
         assert!(oversized.iter().all(|&b| b == 0xa5));
         assert_eq!(small, [0x33; 16]);
 
-        oversized.truncate(MAX_RECORD_BYTES);
+        oversized.truncate(MAX_RETRY_BYTES);
         assert_eq!(
             finish_record(&mut oversized, &mut small, &[0; 4]),
             Err(RetryError::Other("record size outside archive retry limits"))
         );
-        assert_eq!(oversized.len(), MAX_RECORD_BYTES);
+        assert_eq!(oversized.len(), MAX_RETRY_BYTES);
     }
 
     #[test]

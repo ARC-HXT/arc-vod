@@ -1578,6 +1578,9 @@ struct Late {
     shape: Arc<Shape>,
     address: u64,
     read_by: ReadBy,
+    // The shard and the upload queue share this event. Whichever takes
+    // it out of the worker backlog first clears its one pressure marker.
+    pressure: Mutex<Option<crate::list::DetileQueued>>,
     state: Mutex<Bytes>,
     /// Both readers must finish this event before advancing in queue order.
     settled: Condvar,
@@ -1638,10 +1641,16 @@ impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
         Arc::new(Late {
             hosted, shape, address, read_by,
+            pressure: Mutex::new(None),
             state: Mutex::new(Bytes::Waiting),
             settled: Condvar::new(),
             deferred: OnceLock::new(),
         })
+    }
+
+    fn leave_backlog(&self) {
+        let marker = lock(&self.pressure).take();
+        drop(marker);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1692,6 +1701,9 @@ impl Late {
     // event mutex, never the shard, registry or upload queue.
     fn read_turn(&self, turn: ReadTurn<'_>, read: impl FnOnce(&mut Option<UploadCharge>) -> Bytes) -> bool {
         let by_drain = matches!(turn, ReadTurn::Drain);
+        if by_drain {
+            self.leave_backlog();
+        }
         {
             let mut state = self.state();
             // A drain-only event holds the worker's place even before its
@@ -1787,6 +1799,7 @@ impl Late {
     // reader still owns its turn. Read was already settled, so neither
     // release nor take may send a second wake for a now different head.
     fn discard(&self) -> Option<u64> {
+        self.leave_backlog();
         let mut state = self.state();
         let (next, freed, resume) = match *state {
             Bytes::Dropped | Bytes::Cancelled => return None,
@@ -1907,7 +1920,13 @@ fn read_bytes(late: &Late, by_drain: bool, charge: &mut Option<UploadCharge>) ->
     Bytes::Read(Some((buffer, offset)), 0)
 }
 
-type QueuedRead = (Arc<Late>, crate::list::DetileQueued);
+struct QueuedRead(Arc<Late>);
+
+impl Drop for QueuedRead {
+    fn drop(&mut self) {
+        self.0.leave_backlog();
+    }
+}
 
 enum ShardWork {
     Read(QueuedRead),
@@ -1926,8 +1945,8 @@ struct Shard {
 
 impl Shard {
     fn push(&self, late: Arc<Late>) {
-        let queued = (late, crate::list::DetileQueued::new());
-        lock(&self.waiting).push_back(ShardWork::Read(queued));
+        *lock(&late.pressure) = Some(crate::list::DetileQueued::new());
+        lock(&self.waiting).push_back(ShardWork::Read(QueuedRead(late)));
         self.ready.notify_one();
     }
 
@@ -1950,18 +1969,19 @@ impl Shard {
     }
 
     fn pop(&self) -> Arc<Late> {
-        let ShardWork::Read((late, _)) = self.next() else {
+        let ShardWork::Read(queued) = self.next() else {
             unreachable!("a sequential shard never defers an address");
         };
-        late
+        queued.0.clone()
     }
 
     fn run_deferred(self: &Arc<Self>, mut read: impl FnMut(&Late, &mut Option<UploadCharge>) -> Bytes) {
         // A key means the head is still owned by the drain. Only its
-        // followers live here and keep their queue-pressure markers until
-        // actually dequeued. The upload queue still owns every event.
+        // followers live here. They stay counted until dequeued, read by
+        // the drain or discarded. The upload queue still owns every event.
         let mut blocked = HashMap::<u64, VecDeque<QueuedRead>>::new();
-        let mut try_read = |(late, queued): QueuedRead| {
+        let mut try_read = |queued: QueuedRead| {
+            let late = queued.0.clone();
             drop(queued);
             late.read_turn(ReadTurn::Defer(self), |charge| read(&late, charge))
         };
@@ -2267,8 +2287,18 @@ static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
 /// outside it. After each unlock, recheck both the caller's condition and
 /// the available space. An oversized upload always gets its own buffer.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let shared = crate::perf_flags::upload_arena_shared();
+    upload_then_with(len, crate::perf_flags::upload_arena_shared(), may, then, make_upload)
+}
+
+fn upload_then_with<R>(
+    len: u64,
+    shared: bool,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut make: impl FnMut(Want) -> Option<Made>,
+) -> Option<R> {
     let mut waiting = None;
+    let mut failed = false;
     // COM releases can enter the driver. Retire arenas after unlocking.
     let mut gone: Vec<Arena> = Vec::new();
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2281,7 +2311,8 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => {
-                let ahead = shared && q.make_ahead();
+                // Do not immediately repeat a refused allocation on the worker.
+                let ahead = shared && !failed && q.make_ahead();
                 let r = then(q, cut);
                 drop(g);
                 drop(gone);
@@ -2292,6 +2323,9 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             }
             Err(want @ Want::Own(_)) => break want,
             Err(want) if !shared => break want,
+            // A timed-out maker can finish alongside us. After failure take
+            // any space it supplied, without waiting or allocating again.
+            Err(Want::Arena) if failed && q.spares.is_empty() => return None,
             Err(Want::Arena) => match short(
                 q.spares.len(),
                 q.making,
@@ -2313,19 +2347,17 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     let mine = !q.making;
                     q.making = true;
                     drop(g);
-                    let made = make_upload(Want::Arena);
+                    let made = make(Want::Arena);
                     g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     let q = g.get_or_insert_with(Queue::default);
                     if mine {
                         q.making = false;
                     }
-                    let Some(Made::Arena(arena)) = made else {
-                        ARENA_MADE.notify_all();
-                        drop(g);
-                        drop(gone);
-                        return None;
-                    };
-                    gone.extend(q.keep_spare(arena));
+                    if let Some(Made::Arena(arena)) = made {
+                        gone.extend(q.keep_spare(arena));
+                    } else {
+                        failed = true;
+                    }
                     ARENA_MADE.notify_all();
                 }
             },
@@ -2333,7 +2365,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     };
     drop(g);
     drop(gone);
-    let made = make_upload(want)?;
+    // With sharing disabled, another caller can still install an arena.
+    let made = make(want);
+    if made.is_none() && len > OWN_UPLOAD {
+        return None;
+    }
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -2341,7 +2377,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);

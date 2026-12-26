@@ -231,7 +231,7 @@ fn cached_warm_cap() -> u64 {
             return warm_cap_for(keep_commit(), installed_memory(), Some((headroom, headroom)));
         }
     }
-    if crate::heaps::low_ram() {
+    if crate::ram::giving() {
         return 0;
     }
     let limit = configured_warm_cap().unwrap_or_else(|| {
@@ -1013,12 +1013,46 @@ pub fn install_reclaim_probe(may_write: fn(usize, usize) -> bool) {
     let _ = RECLAIM_PROBE.set(may_write);
 }
 
-/// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls.
-pub(crate) fn reclaim_kept() {
+/// Bytes kept for reuse, None while the pager is busy (for the log).
+pub(crate) fn kept_bytes() -> Option<u64> {
+    let guard = STATE.try_lock().ok()?;
+    Some(guard.as_ref().map_or(0, |st| st.warm.bytes + st.tail_bytes))
+}
+
+/// Gives back what is kept for reuse while the PC is short of memory, on a
+/// thread of its own so VirtualFree(MEM_DECOMMIT) never stalls the present thread.
+pub(crate) fn reclaim_kept_async() {
+    use std::sync::mpsc;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("larp-stream-trim".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                while crate::ram::giving() {
+                    match reclaim_kept_step() {
+                        None => break,
+                        Some(true) => std::thread::sleep(Duration::from_millis(16)),
+                        Some(false) => std::thread::sleep(HEADROOM_REFRESH),
+                    }
+                }
+            }
+        }).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
+/// Runs one bounded decommit step (at most 16 calls). Returns `None` when
+/// nothing remains, `Some(true)` when warm/tail/pending items remain for a
+/// quick follow-up, and `Some(false)` when busy or only pinned resting entries
+/// remain (revisit at `HEADROOM_REFRESH`).
+fn reclaim_kept_step() -> Option<bool> {
     const LIMIT: usize = 16;
-    let pending = {
-        let Ok(mut guard) = STATE.try_lock() else { return };
-        let Some(st) = guard.as_mut() else { return };
+    let (pending, staged_bytes) = {
+        let Ok(mut guard) = STATE.try_lock() else { return Some(false) };
+        let Some(st) = guard.as_mut() else { return None };
+        let before = st.warm.bytes + st.tail_bytes;
         st.settle_inherited(LIMIT);
         if let Some(&may_write) = RECLAIM_PROBE.get() {
             st.reclaim_resting(LIMIT, may_write);
@@ -1029,9 +1063,28 @@ pub(crate) fn reclaim_kept() {
             }
         }
         st.trim_tails(0, LIMIT.saturating_sub(st.pending_decommits.len()));
-        st.take_pending_up_to(LIMIT)
+        let after = st.warm.bytes + st.tail_bytes;
+        (st.take_pending_up_to(LIMIT), before.saturating_sub(after))
     };
     finish_decommits(pending);
+    if staged_bytes != 0 {
+        crate::ram::gave(crate::ram::Source::KeptPages, staged_bytes);
+    }
+    let Ok(guard) = STATE.try_lock() else { return Some(false) };
+    let Some(st) = guard.as_ref() else { return None };
+    if st.warm.bytes + st.tail_bytes != 0 || !st.pending_decommits.is_empty() {
+        Some(true)
+    } else if !st.resting.is_empty() && RECLAIM_PROBE.get().is_some() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn reclaim_kept() {
+    let _ = reclaim_kept_step();
 }
 
 impl Drop for State {
@@ -1213,12 +1266,13 @@ impl State {
             return;
         }
         for (&page, b) in self.blocks.iter_mut().filter(|(_, b)| b.tail != 0).take(calls) {
-            if self.tail_bytes <= cap {
-                break;
-            }
             let committed = std::mem::take(&mut b.tail);
             self.tail_bytes -= u64::from(committed) * PAGE as u64;
             self.pending_decommits.push(PendingDecommit { page: page + b.committed, order: None, committed });
+            // Stop before the filter scans more live blocks for another tail.
+            if self.tail_bytes <= cap {
+                break;
+            }
         }
     }
 
@@ -2406,7 +2460,8 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
     } else {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
-    let most = ELASTIC_MOST.load(Relaxed);
+    // No growth while the PC itself is short of memory. Shrinking goes on.
+    let most = if crate::heaps::low_ram() { 0 } else { ELASTIC_MOST.load(Relaxed) };
     let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
     if next(used, budget) == budget {
