@@ -72,9 +72,11 @@ pub(crate) fn second(headroom: Option<(u64, u64)>) {
 }
 
 fn run() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // BELOW_NORMAL (not IDLE) prevents kernel WorkingSet pushlock priority
+    // inversion during VirtualUnlock while staying below title/render threads.
     // SAFETY: a plain call on our own thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     let mut walk = Walk::default();
     let mut rest = REST;
     loop {

@@ -495,7 +495,7 @@ pub(crate) fn second() {
 
 fn trim_upload_spares(ram: bool, limit: usize) {
     let now = crate::host::now_ms();
-    let defer = ram && reaper().is_some();
+    let defer = ram && !CARD_SHORT.load(Ordering::Relaxed) && reaper().is_some();
     let mut retired = Vec::new();
     {
         let mut pool = pool(Kind::Upload);
@@ -862,7 +862,8 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
     // A frame can wait for this thread. Short of RAM a heap the release
     // thread has no room for stays, for the next buffers or the next sweep.
-    let defer = !kind.on_card() && low_ram() && reaper().is_some();
+    // Never defer when shared GPU memory is already tight (`CARD_SHORT`).
+    let defer = !kind.on_card() && low_ram() && !CARD_SHORT.load(Ordering::Relaxed) && reaper().is_some();
     let (released, span) = {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };

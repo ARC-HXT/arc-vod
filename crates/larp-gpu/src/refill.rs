@@ -1,7 +1,7 @@
 //! Bounded upload heap growth, adapted from otormund's vodka #677 (a25f70de7d).
 //! Keep the existing arena coordinator separate: making an arena can enter this one.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ impl Refill {
                 return take().flatten();
             }
             let revision = gate.revision;
-            self.smallest.fetch_min(len, Relaxed);
+            self.smallest.fetch_min(len, SeqCst);
             drop(gate);
 
             // Register before rechecking under the pool lock. Earlier returns
@@ -78,12 +78,12 @@ impl Refill {
     /// After unlocking the pool, skip fragments too small for any waiter.
     /// A matching return can satisfy several requests of different sizes.
     pub(super) fn returned(&self, span: u64) {
-        if span < self.smallest.load(Relaxed) {
+        if span < self.smallest.load(SeqCst) {
             return;
         }
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if span >= self.smallest.load(Relaxed) {
-            self.smallest.store(u64::MAX, Relaxed);
+        if span >= self.smallest.load(SeqCst) {
+            self.smallest.store(u64::MAX, SeqCst);
             gate.revision = gate.revision.wrapping_add(1);
             self.done.notify_all();
         }
@@ -114,7 +114,7 @@ impl Drop for Permit<'_> {
         let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.owner = None;
         gate.revision = gate.revision.wrapping_add(1);
-        self.0.smallest.store(u64::MAX, Relaxed);
+        self.0.smallest.store(u64::MAX, SeqCst);
         self.0.done.notify_all();
     }
 }
@@ -122,7 +122,7 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::sync::{Barrier, mpsc};
 
     const LIMIT: Duration = Duration::from_secs(2);

@@ -673,8 +673,9 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // No request holds the bytes any more (this was the last reference):
-        // a pooled block goes back for a later buffer.
+        // a pooled block goes back for a later buffer unless RAM is being shed.
         if self.pooled
+            && !crate::ram::giving()
             && let Some((class, cap)) = class_of(self.len)
             && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {

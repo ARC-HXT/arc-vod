@@ -893,14 +893,14 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         .and_then(|c| View::validated(c, d.planes, d.fov, d.depth_inverted))
         .map(|v| v.pose());
     let frame = crate::frame::current();
-    let before = held(&LAST_DISPATCH).replace((frame, pose));
+    let before = held(&LAST_DISPATCH).replace((frame, d.render, pose));
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: sanitize_fg_scale(d.vectors_scale),
         jitter: sanitize_fg_jitter(d.jitter),
-        reset: kept_reset(d.reset, before, frame, pose),
+        reset: kept_reset(d.reset, before, frame, d.render, pose),
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
@@ -954,19 +954,24 @@ fn is_camera_cut(
     (cur_fov - prev_fov).abs() > 0.25 * prev_fov
 }
 
-/// The title's frame ([`crate::frame::current`]) and camera at its last
-/// upscaler dispatch whose inputs were copied ([`kept_reset`]).
-static LAST_DISPATCH: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+/// The title's frame ([`crate::frame::current`]), render size, and camera at
+/// its last upscaler dispatch whose inputs were copied ([`kept_reset`]).
+static LAST_DISPATCH: Mutex<Option<(u64, [u32; 2], Option<Pose>)>> = Mutex::new(None);
 
 /// Whether frame generation takes the reset the title asked with its
 /// upscaler dispatch. The title asks one with most of its upscales, cut or
-/// not, so it stands only where a cut is not ruled out: no dispatch the
-/// frame before, a camera not known, or a cut since that dispatch.
-fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
-    let (Some((then, Some(a))), Some(b)) = (before, now) else {
+/// not, so it stands only where a cut or dynamic resolution change is not ruled out.
+fn kept_reset(
+    asked: bool,
+    before: Option<(u64, [u32; 2], Option<Pose>)>,
+    frame: u64,
+    render: [u32; 2],
+    now: Option<Pose>,
+) -> bool {
+    let (Some((then, prev_render, Some(a))), Some(b)) = (before, now) else {
         return asked;
     };
-    asked && (frame > then.saturating_add(1) || is_camera_cut(a.0, b.0, a.1, b.1, a.2, b.2))
+    asked && (frame > then.saturating_add(1) || render != prev_render || is_camera_cut(a.0, b.0, a.1, b.1, a.2, b.2))
 }
 
 /// A miss replaces only this recording. An abandoned list cannot erase
@@ -978,6 +983,7 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
 }
 
 fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
+    *held(&LAST_DISPATCH) = None;
     let warp = crate::framewarp::active().then(|| (None, crate::framewarp::snapshot_consumed()));
     pending_input(epoch, title_list, None, warp);
 }
@@ -3371,17 +3377,19 @@ mod tests {
     fn the_titles_reset_stands_only_where_a_cut_is_not_ruled_out() {
         use super::{Pose, kept_reset};
         let at = |x: f64| -> Pose { ([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) };
-        assert!(!kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(0.5))));
-        assert!(!kept_reset(false, Some((10, Some(at(0.0)))), 11, Some(at(50.0))));
-        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(50.0))));
-        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 12, Some(at(0.5))));
-        assert!(kept_reset(true, Some((10, None)), 11, Some(at(0.5))));
-        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, None));
-        assert!(kept_reset(true, None, 11, Some(at(0.5))));
+        let res = [1280, 720];
+        assert!(!kept_reset(true, Some((10, res, Some(at(0.0)))), 11, res, Some(at(0.5))));
+        assert!(!kept_reset(false, Some((10, res, Some(at(0.0)))), 11, res, Some(at(50.0))));
+        assert!(kept_reset(true, Some((10, res, Some(at(0.0)))), 11, [1152, 648], Some(at(0.5))));
+        assert!(kept_reset(true, Some((10, res, Some(at(0.0)))), 11, res, Some(at(50.0))));
+        assert!(kept_reset(true, Some((10, res, Some(at(0.0)))), 12, res, Some(at(0.5))));
+        assert!(kept_reset(true, Some((10, res, None)), 11, res, Some(at(0.5))));
+        assert!(kept_reset(true, Some((10, res, Some(at(0.0)))), 11, res, None));
+        assert!(kept_reset(true, None, 11, res, Some(at(0.5))));
         let turned: Pose = ([0.0; 3], [0.0, 0.0, -1.0], 1.0);
-        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(turned)));
+        assert!(kept_reset(true, Some((10, res, Some(at(0.0)))), 11, res, Some(turned)));
         let zoomed: Pose = ([0.0; 3], [0.0, 0.0, 1.0], 1.3);
-        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(zoomed)));
+        assert!(kept_reset(true, Some((10, res, Some(at(0.0)))), 11, res, Some(zoomed)));
     }
 
     #[test]

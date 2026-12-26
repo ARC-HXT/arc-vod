@@ -200,10 +200,14 @@ fn warm_limit(explicit_mb: Option<u64>, physical_bytes: Option<u64>) -> u64 {
 }
 
 /// The warm pool's cap for the host's installed memory and its commit and
-/// physical headroom.
+/// physical headroom. On hosts with at most [`KEEP_INSTALLED`] (or unknown)
+/// memory, the tighter of commit and physical headroom decides so a large
+/// pagefile cannot hide resident RAM pressure.
 fn warm_cap_for(keep: bool, installed: Option<u64>, headroom: Option<(u64, u64)>) -> u64 {
-    let cap = warm_cap_for_headroom(headroom.map(|(commit, _)| commit));
-    if !keep || cap < WARM_CAP_NORMAL || installed.is_none_or(|bytes| bytes <= KEEP_INSTALLED) {
+    let small = installed.is_none_or(|bytes| bytes <= KEEP_INSTALLED);
+    let effective = headroom.map(|(commit, physical)| if small { commit.min(physical) } else { commit });
+    let cap = warm_cap_for_headroom(effective);
+    if !keep || cap < WARM_CAP_NORMAL || small {
         return cap;
     }
     // Both, as kept pages are resident: a large page file is no spare RAM.
@@ -1072,7 +1076,7 @@ fn reclaim_kept_step() -> Option<bool> {
     }
     let Ok(guard) = STATE.try_lock() else { return Some(false) };
     let Some(st) = guard.as_ref() else { return None };
-    if st.warm.bytes + st.tail_bytes != 0 || !st.pending_decommits.is_empty() {
+    if st.warm.bytes + st.tail_bytes != 0 || !st.pending_decommits.is_empty() || !st.inherited.is_empty() {
         Some(true)
     } else if !st.resting.is_empty() && RECLAIM_PROBE.get().is_some() {
         Some(false)
@@ -3160,6 +3164,11 @@ mod tests {
         for mb in [0, 32, 256, 512] {
             assert_eq!(warm_limit(Some(mb), small), mb << 20);
         }
+        // On <= 16 GiB hosts, tight physical RAM shrinks the warm cap even with ample pagefile commit.
+        const GB: u64 = 1 << 30;
+        assert_eq!(warm_cap_for(true, small, Some((40 * GB, 2 * GB))), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for(true, small, Some((40 * GB, 5 * GB))), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for(true, Some(32 * GB), Some((40 * GB, 2 * GB))), WARM_CAP_NORMAL);
         assert_eq!(warm_limit(Some(u64::MAX), small), u64::MAX);
     }
 

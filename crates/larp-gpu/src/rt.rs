@@ -1845,12 +1845,22 @@ mod generation_tests {
         assert_eq!(standing_after_discards(standings[3], 0x2000, &discarded), None);
         assert_eq!(standing_after_discards(Some(1024), 0x4000, &discarded), Some(1024));
 
-        // Cached scratch skips `pieces::holds` when outside range, rejects when
-        // pieces hold the address, and reuses when inside range and unheld.
-        let cached = Some(77u32);
+        // Cached scratch skips `pieces::holds` when outside unshadowed span or
+        // after a buffer table change, rejects when pieces hold the address,
+        // and reuses only when inside the valid unshadowed span.
+        let cached = Some((77u32, 0x1000u64, 0x1400u64, 0x2000u64, 5u64));
         let mut pieces_checked = 0usize;
+        // Nested buffer starts at 0x1400 -> must NOT hit outer shadow at 0x1400.
         assert_eq!(
-            resolve_cached_scratch(&cached, |_| false, || {
+            resolve_cached_scratch(&cached, 0x1400, 5, || {
+                pieces_checked += 1;
+                false
+            }),
+            None
+        );
+        // Stale buffer_seq -> must NOT hit.
+        assert_eq!(
+            resolve_cached_scratch(&cached, 0x1200, 6, || {
                 pieces_checked += 1;
                 false
             }),
@@ -1858,7 +1868,7 @@ mod generation_tests {
         );
         assert_eq!(pieces_checked, 0);
         assert_eq!(
-            resolve_cached_scratch(&cached, |_| true, || {
+            resolve_cached_scratch(&cached, 0x1200, 5, || {
                 pieces_checked += 1;
                 true
             }),
@@ -1866,7 +1876,7 @@ mod generation_tests {
         );
         assert_eq!(pieces_checked, 1);
         assert_eq!(
-            resolve_cached_scratch(&cached, |_| true, || {
+            resolve_cached_scratch(&cached, 0x1200, 5, || {
                 pieces_checked += 1;
                 false
             }),
@@ -4102,7 +4112,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             visit(&|dest| m.as_ref().and_then(|m| m.get(&dest)).map(|s| (s.update_source(), s.size)));
         },
     );
-    let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
+    let mut last_scratch: Option<(Arc<crate::shadow::Shadow>, u64, u64, u64, u64)> = None;
     let mut discarded: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
     let mut jobs = Vec::with_capacity(pending.len());
     for ((mut job, i), standing) in pending.into_iter().zip(standings) {
@@ -4175,12 +4185,13 @@ fn standing_after_discards(standing: Option<u64>, dest: u64, discarded: &[u64]) 
 
 #[inline]
 fn resolve_cached_scratch<T: Clone>(
-    cached: &Option<T>,
-    offset_in: impl FnOnce(&T) -> bool,
+    cached: &Option<(T, u64, u64, u64, u64)>,
+    at: u64,
+    seq: u64,
     pieces_held: impl FnOnce() -> bool,
 ) -> Option<T> {
-    let hit = cached.as_ref()?;
-    (offset_in(hit) && !pieces_held()).then(|| hit.clone())
+    let (hit, from, until, end, hit_seq) = cached.as_ref()?;
+    (*hit_seq == seq && *from <= at && at < *until && at < *end && !pieces_held()).then(|| hit.clone())
 }
 
 impl Job {
@@ -4222,18 +4233,19 @@ fn title_scratch(
     index: usize,
     need: u64,
     full_tlas: bool,
-    cached: &mut Option<Arc<crate::shadow::Shadow>>,
+    cached: &mut Option<(Arc<crate::shadow::Shadow>, u64, u64, u64, u64)>,
 ) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return Err(());
     }
-    let copy = if let Some(hit) =
-        resolve_cached_scratch(cached, |c| c.offset_in(at).is_some(), || crate::pieces::holds(at, 1))
-    {
+    let seq = crate::descriptor::stage::buffer_seq();
+    let copy = if let Some(hit) = resolve_cached_scratch(cached, at, seq, || crate::pieces::holds(at, 1)) {
         hit
     } else {
-        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+        let Some((found, from, until, end)) =
+            crate::shadow::try_find_with_span(at, 1).ok().flatten().filter(|(c, ..)| c.owned())
+        else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -4244,7 +4256,9 @@ fn title_scratch(
             C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
             return Err(());
         };
-        *cached = Some(found.clone());
+        if until > at.saturating_add(1) {
+            *cached = Some((found.clone(), from, until, end, seq));
+        }
         found
     };
     let left = copy.left(at);
@@ -4281,7 +4295,7 @@ fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
 fn scratch_range(sorted: &[u64], index: usize, at: u64, left: u64) -> u64 {
     // If the batch assigned scratch in build order and the next start
     // differs, it bounds this build. Otherwise find the next distinct one.
-    if sorted[index] == at {
+    if sorted.get(index) == Some(&at) {
         let Some(&next) = sorted.get(index + 1) else { return left };
         if next != at {
             return (next - at).min(left);
