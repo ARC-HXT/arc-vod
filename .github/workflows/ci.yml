@@ -70,17 +70,21 @@ jobs:
         id: shader-cache
         uses: actions/cache@v4
         with:
-          path: target/shader-replace
-          key: vodka-dxc-v1-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs') }}
+          path: |
+            target/shader-replace
+            target/nvidia-op98
+          key: vodka-dxc-v2-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs') }}
 
       - name: Refresh cached shader mtimes after checkout
         if: steps.shader-cache.outputs.cache-hit == 'true'
         shell: pwsh
         run: |
-          if (Test-Path target/shader-replace) {
-            $now = [DateTime]::UtcNow
-            Get-ChildItem -LiteralPath target/shader-replace -Recurse -File | ForEach-Object {
-              $_.LastWriteTimeUtc = $now
+          $now = [DateTime]::UtcNow
+          foreach ($d in @('target/shader-replace', 'target/nvidia-op98')) {
+            if (Test-Path $d) {
+              Get-ChildItem -LiteralPath $d -Recurse -File | ForEach-Object {
+                $_.LastWriteTimeUtc = $now
+              }
             }
           }
 
@@ -148,17 +152,21 @@ jobs:
         id: shader-cache
         uses: actions/cache@v4
         with:
-          path: target/shader-replace
-          key: vodka-dxc-v1-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs') }}
+          path: |
+            target/shader-replace
+            target/nvidia-op98
+          key: vodka-dxc-v2-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs') }}
 
       - name: Refresh cached shader mtimes after checkout
         if: steps.shader-cache.outputs.cache-hit == 'true'
         shell: pwsh
         run: |
-          if (Test-Path target/shader-replace) {
-            $now = [DateTime]::UtcNow
-            Get-ChildItem -LiteralPath target/shader-replace -Recurse -File | ForEach-Object {
-              $_.LastWriteTimeUtc = $now
+          $now = [DateTime]::UtcNow
+          foreach ($d in @('target/shader-replace', 'target/nvidia-op98')) {
+            if (Test-Path $d) {
+              Get-ChildItem -LiteralPath $d -Recurse -File | ForEach-Object {
+                $_.LastWriteTimeUtc = $now
+              }
             }
           }
 

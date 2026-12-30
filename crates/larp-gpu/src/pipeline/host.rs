@@ -573,6 +573,8 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// The 1-DWORD descriptor table for NVAPI shader-extension fake UAV (`u127, space99`).
+    pub(crate) nvapi_extn_param: Option<u32>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     /// Promoted static table CBVs: (table root parameter, table entry index, ours).
@@ -1185,7 +1187,8 @@ fn content_read_only(stage: &Stage, static_data: u64) -> bool {
     !t.stores && !t.stores_by_address && !t.stores_images && !t.replaced
         && !t.used.iter().any(|r| r.kind == larp_shader::ResourceType::Uav)
         && stage.root_uavs.is_empty() && stage.promoted_table_uavs.is_empty()
-        && stage.promoted_uav_bundle.is_none() && stage.plan.inline.is_none()
+        && stage.promoted_uav_bundle.is_none() && stage.nvapi_extn_param.is_none()
+        && stage.plan.inline.is_none()
         && stage.promoted_srvs.iter().all(|v| stable(v.4))
         && stage.promoted_table_srvs.iter().all(|v| stable(v.4))
         && stage.promoted_cbvs.iter().all(|v| stable(v.2))
@@ -1686,6 +1689,7 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        crate::rt::nvapi::warm(&host.device);
         let any_stage_stores = stages
             .iter()
             .enumerate()
@@ -1728,6 +1732,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                nvapi_extn_param: None,
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
@@ -2107,6 +2112,34 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if compute.is_some()
+                && crate::rt::nvapi::op98_qualified(&host.device)
+                && dxils
+                    .get(i)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(crate::rt::nvapi::dxil_uses_nvapi_extn)
+            {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: crate::rt::nvapi::NVAPI_EXTN_REGISTER,
+                    RegisterSpace: crate::rt::nvapi::NVAPI_EXTN_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                stage.nvapi_extn_param = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
             bound.push(stage);
         }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
@@ -2218,13 +2251,15 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let uses_nvapi = bound.first().is_some_and(|s| s.nvapi_extn_param.is_some());
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
+            let salt = if uses_nvapi { "nvapi-u127-s99" } else { "" };
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], salt);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -2234,6 +2269,15 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |attempt| unsafe {
+                    let _slot = if uses_nvapi {
+                        Some(crate::rt::nvapi::enter_extn_slot_space(
+                            &host.device,
+                            crate::rt::nvapi::NVAPI_EXTN_REGISTER,
+                            crate::rt::nvapi::NVAPI_EXTN_SPACE,
+                        )?)
+                    } else {
+                        None
+                    };
                     let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
                     attempt.create(PipelineDesc::Compute(&host.device, &desc))
                 },
@@ -3027,6 +3071,7 @@ pub(super) mod tests {
         Stage {
             shader,
             user_data: Some((0, 8)),
+            nvapi_extn_param: None,
             root_cbvs: vec![(1, 1)],
             promoted_cbvs: vec![(2, 0, 2)],
             root_srvs: vec![

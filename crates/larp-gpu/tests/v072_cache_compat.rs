@@ -150,7 +150,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "55b5d8094b1e19c7d87da746f38b74cc611097513e0951392718cd0262ee1428",
+        "af0bc4f819313ccbefcf3d55b187552d83c3ff918ded6ac7bc8ae2c4655fcfe0",
     );
     pin(
         "pipeline keys",
@@ -177,7 +177,7 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
+        "d0792abcb1daae3c3cb83f9ccafebfd53998b867b7e0cd3c78a71c71063ea86f",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -227,7 +227,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "d845efa0bcc3dda7fffa712dfd479619adb6a61c035c1a68eac5a4eebe1bb92c",
+        "892b3974e01ba479838a538190c1edd811e789449ace6a79226fe30be1ad81b4",
     );
 }
 

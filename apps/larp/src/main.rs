@@ -17,6 +17,7 @@ mod interiors_pool;
 mod map_types;
 mod mips;
 mod mods;
+mod op98;
 mod pieces;
 mod rain;
 mod record_room;
@@ -307,6 +308,7 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    op98::register();
     #[cfg(windows)]
     tune_allocator();
     let cli = Cli::try_parse();

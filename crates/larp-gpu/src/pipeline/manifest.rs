@@ -440,6 +440,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NVIDIA_MATERIAL_FLICKER",
     "LARP_HEAP_COALESCE",
     "LARP_TEX_BLOCK_MB",
+    // NVAPI op98 native RT vertex fetch: `incremental.rs` tracks the 6 RT compute
+    // replacements individually via `shader_replace::active_fingerprints()`, and
+    // `pipeline/host.rs` salts their compute blobs (`nvapi-u127-s99`). Keep these
+    // out of `env_identity()` so toggling them never cascades to ~81k cold pipelines.
+    "LARP_RT_NVAPI_NATIVE",
+    "LARP_RT_NVAPI_ELIDE_COPIES",
     "LARP_CARD_WAIT",
     "LARP_CARD_WAIT_BOUND_S",
     "LARP_EPOCH_SHIFT",
@@ -1573,6 +1579,7 @@ mod tests {
             "LARP_PLACED_DROP_EVICT",
             "LARP_RR_MENU_PLAIN",
             "LARP_RESIDENCY_IDLE_LOW",
+            "LARP_RT_NVAPI_NATIVE", "LARP_RT_NVAPI_ELIDE_COPIES",
             "LARP_POOL_PACK", "LARP_UHD_PACK", "LARP_SWAP_BUFFERS", "LARP_BUFFER_SEQ_ISOLATE", "LARP_PLACED_UNMAP_EVICT",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
