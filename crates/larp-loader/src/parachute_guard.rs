@@ -304,10 +304,10 @@ mod tests {
     #[test]
     fn recovers_missing_script_list_entry_as_zero() {
         let gap = AFTER_LIST_RVA - LIST_RVA;
-        let mut image = title_image::TitleImage::new(LIST_RVA..AFTER_LIST_RVA + AFTER_LIST_CODE.len());
-        let base = image.base();
-        image.bytes_mut()[..LIST_CODE.len()].copy_from_slice(&LIST_CODE);
-        image.bytes_mut()[gap..].copy_from_slice(&AFTER_LIST_CODE);
+        let mut image = vec![0u8; gap + AFTER_LIST_CODE.len()];
+        image[..LIST_CODE.len()].copy_from_slice(&LIST_CODE);
+        image[gap..].copy_from_slice(&AFTER_LIST_CODE);
+        let base = image.as_ptr() as usize - LIST_RVA;
 
         assert!(!enable_script_list_guard("other image", base));
         assert!(!enable_script_list_guard(TITLE_HASH, usize::MAX));
@@ -347,9 +347,9 @@ mod tests {
         assert!(!recover_list(base, &fault, &mut ctx));
         stack[1] = 0;
         std::hint::black_box(&mut stack);
-        image.bytes_mut()[gap] ^= 1;
+        image[gap] ^= 1;
         assert!(!recover_list(base, &fault, &mut ctx));
-        image.bytes_mut()[gap] ^= 1;
+        image[gap] ^= 1;
         assert_eq!(ctx.Rip as usize, base + LIST_RVA);
 
         assert!(enable_script_list_guard(TITLE_HASH, base));
