@@ -65,7 +65,7 @@ pub(crate) unsafe fn offline(desc: PipelineDesc<'_>) -> Result<ID3D12PipelineSta
             let root = crate::rt::nvapi::offline_validation_root_signature(device, cs_bytes)?;
             // SAFETY: borrowed `pRootSignature` pointer whose lifetime spans `create_inner` below;
             // construct directly without `d.clone()` to avoid leaking a COM ref on `d.pRootSignature`.
-            let patched = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            let patched = windows::Win32::Graphics::Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: d.CS,
                 NodeMask: d.NodeMask,
